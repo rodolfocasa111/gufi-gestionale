@@ -276,7 +276,6 @@ async function fotoExtra(op: Operatore, form: FormData) {
 
 // --- CONTROLLO DURANTE IL TURNO ---
 // Attivo solo tra entrata e uscita, solo se acceso dal gestionale e dopo la presa visione dell'informativa.
-const FINESTRA_MIN = 15; // minuti per rispondere a una verifica di presenza
 
 async function turnoInCorso(op: Operatore) {
   const ieri = oraItaliana(new Date(Date.now() - 86400000)).iso;
@@ -299,10 +298,10 @@ async function turnoInCorso(op: Operatore) {
 
 const impostazioni = async () => (await sql`select * from app_impostazioni where id = 1`)[0];
 
-function verifica(entrata: Date, minuti: number) {
+function verifica(entrata: Date, minuti: number, risposta: number) {
   const passati = (Date.now() - entrata.getTime()) / 60000;
   const numero = Math.floor(passati / minuti);
-  return { numero, restano: FINESTRA_MIN - (passati - numero * minuti) };
+  return { numero, restano: risposta - (passati - numero * minuti) };
 }
 
 async function statoControllo(op: Operatore) {
@@ -312,7 +311,7 @@ async function statoControllo(op: Operatore) {
   const base = { attivo: true, informativa: !!letta, giorni: imp.giorni_conservazione, ogni: imp.minuti_controllo };
   const t = await turnoInCorso(op);
   if (!t) return { ...base, id_turno: null, verifica: null };
-  const v = verifica(t.entrata, imp.minuti_controllo);
+  const v = verifica(t.entrata, imp.minuti_controllo, imp.minuti_risposta);
   let aperta = null;
   if (v.numero >= 1 && v.restano > 0) {
     const [fatta] = await sql`select 1 from app_controlli where id_turno = ${t.id_turno} and numero = ${v.numero}`;

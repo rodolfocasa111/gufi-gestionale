@@ -22,9 +22,11 @@ revoke all on public.app_sessioni, public.app_accessi_falliti from anon, authent
 create table if not exists public.app_impostazioni (
   id int primary key default 1 check (id = 1),
   attivo boolean not null default false,
-  minuti_controllo int not null default 120 check (minuti_controllo between 30 and 480),
-  raggio_metri int not null default 200 check (raggio_metri between 50 and 5000),
-  giorni_conservazione int not null default 30 check (giorni_conservazione between 1 and 180)
+  minuti_controllo int not null default 120 check (minuti_controllo between 15 and 720),
+  minuti_risposta int not null default 30 check (minuti_risposta between 5 and 240),
+  raggio_metri int not null default 500 check (raggio_metri between 50 and 20000),
+  giorni_conservazione int not null default 30 check (giorni_conservazione between 1 and 180),
+  check (minuti_risposta <= minuti_controllo)
 );
 insert into public.app_impostazioni (id) values (1) on conflict do nothing;
 
@@ -37,7 +39,8 @@ create table if not exists public.app_informativa (
 create table if not exists public.app_luoghi (
   id_postazione text primary key,
   lat double precision not null check (lat between -90 and 90),
-  lon double precision not null check (lon between -180 and 180)
+  lon double precision not null check (lon between -180 and 180),
+  raggio_metri int check (raggio_metri between 50 and 20000) -- vuoto: vale quello generale
 );
 create table if not exists public.app_posizioni (
   id bigint generated always as identity primary key,
