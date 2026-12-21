@@ -1,6 +1,6 @@
 // Tiene in memoria solo i file dell'app, così si apre anche con poca rete. I dati arrivano sempre dal server.
-const VERSIONE = "gufi-1";
-const FILE = ["./", "index.html", "stile.css", "config.js", "app.js", "manifest.webmanifest", "icone/icona-192.png"];
+const VERSIONE = "gufi-2";
+const FILE = ["./", "index.html", "stile.css", "config.js", "sorveglianza.js", "app.js", "manifest.webmanifest", "icone/icona-192.png", "icone/logo.png", "font/barlow-condensed-600.woff2"];
 
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(VERSIONE).then((c) => c.addAll(FILE)).then(() => self.skipWaiting()));

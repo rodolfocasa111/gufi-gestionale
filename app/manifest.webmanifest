@@ -1,6 +1,6 @@
 {
   "name": "I Gufi della Notte",
-  "short_name": "Gufi",
+  "short_name": "Gufi Security",
   "description": "Turni e timbrature degli operatori",
   "lang": "it",
   "id": "./",
@@ -8,8 +8,8 @@
   "scope": "./",
   "display": "standalone",
   "orientation": "portrait",
-  "background_color": "#101828",
-  "theme_color": "#101828",
+  "background_color": "#0c141b",
+  "theme_color": "#0c141b",
   "icons": [
     { "src": "icone/icona-192.png", "sizes": "192x192", "type": "image/png" },
     { "src": "icone/icona-512.png", "sizes": "512x512", "type": "image/png" },

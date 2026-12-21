@@ -128,6 +128,7 @@ async function accedi(corpo: Record<string, unknown>, ip: string) {
 
   const token = esa(crypto.getRandomValues(new Uint8Array(32)));
   await sql`delete from app_sessioni where scade < now()`;
+  await pulisciPosizioni();
   await sql`
     insert into app_sessioni (token_hash, id_guardia, impronta_password, scade)
     values (${await sha256(token)}, ${trovata.id_guardia}, ${await sha256(registrata)}, now() + ${GIORNI_SESSIONE} * interval '1 day')`;
@@ -152,6 +153,7 @@ async function sessione(req: Request) {
 // --- TURNI ---
 // Le date dei turni creati dal gestionale sono testo "gg/mm/aaaa"; quelli importati in altri formati restano nel gestionale.
 async function elencoTurni(op: Operatore) {
+  await pulisciPosizioni();
   const righe = await sql`
     with t as (
       select *, case when data ~ '^\\d{2}/\\d{2}/\\d{4}$' then substr(data,7,4) || '-' || substr(data,4,2) || '-' || substr(data,1,2) end as giorno
@@ -179,6 +181,7 @@ async function elencoTurni(op: Operatore) {
   const pulito = ({ mio: _, ...t }: typeof turni[number]) => t;
   return {
     operatore: op,
+    controllo: await statoControllo(op),
     oggi: oraItaliana().iso,
     attivi: turni.filter(daFare).reverse().map(pulito),
     // Alcuni codici sono stati riassegnati: nello storico contano solo i turni con il proprio cognome.
@@ -271,6 +274,110 @@ async function fotoExtra(op: Operatore, form: FormData) {
   return { ok: true };
 }
 
+// --- CONTROLLO DURANTE IL TURNO ---
+// Attivo solo tra entrata e uscita, solo se acceso dal gestionale e dopo la presa visione dell'informativa.
+const FINESTRA_MIN = 15; // minuti per rispondere a una verifica di presenza
+
+async function turnoInCorso(op: Operatore) {
+  const ieri = oraItaliana(new Date(Date.now() - 86400000)).iso;
+  const [t] = await sql`
+    with t as (
+      select *, substr(data,7,4) || '-' || substr(data,4,2) || '-' || substr(data,1,2) as giorno,
+             to_timestamp(check_in_effettivo, 'DD/MM/YYYY HH24:MI:SS')::timestamp at time zone 'Europe/Rome' as entrata
+      from turni
+      where lower(trim(id_guardia)) = ${op.id.toLowerCase()} and data ~ '^\\d{2}/\\d{2}/\\d{4}$'
+        and check_in_effettivo ~ '^\\d{2}/\\d{2}/\\d{4} \\d{2}:\\d{2}:\\d{2}$'
+        and coalesce(trim(check_out_effettivo), '') in ('', 'None')
+    )
+    select t.id_turno, t.giorno, t.entrata, t.gps_check_in, l.lat, l.lon,
+           coalesce(nullif(trim(p.nome_cliente), ''), t.id_postazione, 'ND') as posto
+    from t left join postazioni p on trim(p.id_postazione) = trim(t.id_postazione)
+           left join app_luoghi l on l.id_postazione = trim(t.id_postazione)
+    where t.giorno >= ${ieri} order by t.entrata desc limit 1`;
+  return t;
+}
+
+const impostazioni = async () => (await sql`select * from app_impostazioni where id = 1`)[0];
+
+function verifica(entrata: Date, minuti: number) {
+  const passati = (Date.now() - entrata.getTime()) / 60000;
+  const numero = Math.floor(passati / minuti);
+  return { numero, restano: FINESTRA_MIN - (passati - numero * minuti) };
+}
+
+async function statoControllo(op: Operatore) {
+  const imp = await impostazioni();
+  if (!imp?.attivo) return { attivo: false };
+  const [letta] = await sql`select 1 from app_informativa where id_guardia = ${op.id}`;
+  const base = { attivo: true, informativa: !!letta, giorni: imp.giorni_conservazione, ogni: imp.minuti_controllo };
+  const t = await turnoInCorso(op);
+  if (!t) return { ...base, id_turno: null, verifica: null };
+  const v = verifica(t.entrata, imp.minuti_controllo);
+  let aperta = null;
+  if (v.numero >= 1 && v.restano > 0) {
+    const [fatta] = await sql`select 1 from app_controlli where id_turno = ${t.id_turno} and numero = ${v.numero}`;
+    if (!fatta) aperta = { numero: v.numero, minuti: Math.max(1, Math.floor(v.restano)) };
+  }
+  return { ...base, id_turno: t.id_turno, verifica: aperta };
+}
+
+function metri(lat1: number, lon1: number, lat2: number, lon2: number) {
+  const g = Math.PI / 180;
+  const a = Math.sin((lat2 - lat1) * g / 2) ** 2 + Math.cos(lat1 * g) * Math.cos(lat2 * g) * Math.sin((lon2 - lon1) * g / 2) ** 2;
+  return Math.round(12742000 * Math.asin(Math.sqrt(a)));
+}
+
+function distanzaDa(t: Record<string, unknown>, lat: number, lon: number) {
+  if (t.lat != null) return metri(Number(t.lat), Number(t.lon), lat, lon);
+  const [a, b] = testo(t.gps_check_in).split(",").map(Number);
+  return Number.isFinite(a) && Number.isFinite(b) ? metri(a, b, lat, lon) : null;
+}
+
+async function salvaPosizioni(op: Operatore, corpo: Record<string, unknown>) {
+  const stato = await statoControllo(op);
+  if (!("id_turno" in stato) || !stato.informativa || !stato.id_turno || stato.id_turno !== corpo.id_turno) return { controllo: stato };
+  const t = (await turnoInCorso(op))!;
+  const adesso = Date.now();
+  const righe = (Array.isArray(corpo.punti) ? corpo.punti.slice(0, 200) : []).flatMap((p) => {
+    const lat = Number(p?.lat), lon = Number(p?.lon), fa = Number(p?.secondi_fa), pr = Number(p?.precisione);
+    if (![lat, lon, fa, pr].every(Number.isFinite) || Math.abs(lat) > 90 || Math.abs(lon) > 180 || fa < 0) return [];
+    const quando = new Date(adesso - fa * 1000);
+    if (quando < t.entrata) return []; // mai prima dell'entrata
+    return [{ id_turno: t.id_turno, id_guardia: op.id, quando, lat, lon, precisione: Math.min(99999, Math.round(Math.abs(pr))), distanza: distanzaDa(t, lat, lon) }];
+  });
+  if (righe.length) await sql`insert into app_posizioni ${sql(righe)} on conflict do nothing`;
+  return { controllo: stato, salvati: righe.length };
+}
+
+async function rispondiVerifica(op: Operatore, form: FormData) {
+  const stato = await statoControllo(op);
+  if (!("verifica" in stato) || !stato.verifica || stato.id_turno !== testo(form.get("id_turno"))) {
+    throw new Errore(409, "Non c'è nessuna verifica da fare in questo momento.");
+  }
+  const t = (await turnoInCorso(op))!;
+  const foto = await leggiFoto(form);
+  if (!foto) throw new Errore(400, "Per la verifica serve una foto.");
+  const gps = leggiGps(form);
+  const n = stato.verifica.numero;
+  const link = await caricaFoto(op, t as unknown as Record<string, string>, foto, `${pulisciNome(t.id_turno)}_Verifica_${n}`, "CONTROLLO", gps);
+  const [lat, lon] = gps.split(",").map(Number);
+  await sql`
+    insert into app_controlli (id_turno, numero, id_guardia, foto, gps, distanza)
+    values (${t.id_turno}, ${n}, ${op.id}, ${link}, ${gps}, ${Number.isFinite(lat) ? distanzaDa(t, lat, lon) : null}) on conflict do nothing`;
+  await registraLog(op.nome, "VERIFICA_PRESENZA", `Turno ${t.id_turno} - ${t.posto}, verifica ${n} (app)`);
+  return { ok: true };
+}
+
+async function leggiInformativa(op: Operatore) {
+  await sql`insert into app_informativa (id_guardia) values (${op.id}) on conflict do nothing`;
+  await registraLog(op.nome, "INFORMATIVA_POSIZIONE", "Presa visione dell'informativa sulla posizione (app)");
+  return { ok: true };
+}
+
+// Le posizioni più vecchie del periodo scelto vengono eliminate a ogni apertura dell'app.
+const pulisciPosizioni = () =>
+  sql`delete from app_posizioni where quando < now() - (select giorni_conservazione from app_impostazioni where id = 1) * interval '1 day'`;
+
 export async function gestisci(req: Request): Promise<Response> {
   if (req.method === "OPTIONS") return new Response(null, { headers: CORS });
   try {
@@ -288,6 +395,12 @@ export async function gestisci(req: Request): Promise<Response> {
         return risposta(await timbra(op, await req.formData()));
       case "foto":
         return risposta(await fotoExtra(op, await req.formData()));
+      case "posizioni":
+        return risposta(await salvaPosizioni(op, await req.json().catch(() => ({}))));
+      case "verifica":
+        return risposta(await rispondiVerifica(op, await req.formData()));
+      case "informativa":
+        return risposta(await leggiInformativa(op));
       case "esci":
         await sql`delete from app_sessioni where token_hash = ${token_hash}`;
         return risposta({ ok: true });

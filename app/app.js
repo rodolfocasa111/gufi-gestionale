@@ -57,6 +57,7 @@ async function chiama(azione, corpo, attesa = 20000) {
   if (r.status === 401 && azione !== "accedi") {
     memoria.scrivi(null);
     dati = null;
+    sorveglianza.ferma();
     if (pannello.open) pannello.close();
     mostraAccesso("Accesso scaduto o password cambiata. Accedi di nuovo.");
   }
@@ -98,9 +99,8 @@ function mostraAccesso(messaggio) {
     },
   }, el("label", { for: "cognome" }, "Cognome"), cognome, el("label", { for: "password" }, "Password"), password, errore, invia);
   schermo.replaceChildren(el("div", { class: "accesso" },
-    el("img", { src: "icone/icona-192.png", alt: "" }),
-    el("h1", {}, "I Gufi della Notte"),
-    el("p", { class: "tenue" }, "Entra con il cognome e la password che usi per i turni."),
+    el("img", { src: "icone/logo.png", alt: "I Gufi della Notte Security", width: "392", height: "392" }),
+    el("p", { class: "tenue" }, "Accesso operatori"),
     modulo, riquadroInstalla()));
 }
 
@@ -127,6 +127,7 @@ addEventListener("beforeinstallprompt", (e) => {
 // --- TURNI ---
 async function aggiorna() {
   dati = await chiama("turni");
+  sorveglianza.imposta(dati.controllo);
   disegna();
 }
 
@@ -159,7 +160,39 @@ function schedaTurno(t, evidenza) {
     t.entrata || t.uscita ? el("div", { class: "stato" },
       el("p", {}, "Entrata", el("b", { class: t.entrata ? "fatto" : "tenue" }, soloOra(t.entrata) ?? "Non registrata")),
       el("p", {}, "Uscita", el("b", { class: t.uscita ? "fatto" : "tenue" }, soloOra(t.uscita) ?? "Da registrare"))) : null,
+    dati.controllo.attivo && dati.controllo.id_turno === t.id ? sorveglianza.riquadro() : null,
     azioni);
+}
+
+function riquadroVerifica() {
+  const v = dati.controllo.verifica;
+  const t = v && dati.attivi.find((x) => x.id === dati.controllo.id_turno);
+  if (!t) return null;
+  return el("section", { class: "verifica", role: "alert" }, el("h3", {}, "Verifica di presenza"),
+    el("p", {}, `Scatta una foto dalla postazione entro ${v.minuti} ${v.minuti === 1 ? "minuto" : "minuti"}.`),
+    el("button", { class: "primario", onclick: () => apriTimbra(t, "VERIFICA") }, "Fai la verifica"));
+}
+
+function mostraInformativa() {
+  const c = dati.controllo;
+  const errore = el("p", { class: "errore", role: "alert" });
+  schermo.replaceChildren(el("div", { class: "informativa" },
+    el("h1", {}, "Posizione durante il turno"),
+    el("p", {}, "Prima di continuare leggi come viene usata la tua posizione."),
+    el("ul", {},
+      el("li", {}, "Viene registrata solo da quando segni l'entrata a quando segni l'uscita."),
+      el("li", {}, "I responsabili vedono dove sei, gli spostamenti e la distanza dalla postazione."),
+      el("li", {}, `Ogni ${c.ogni} minuti di turno ti viene chiesta una foto di verifica.`),
+      el("li", {}, `Le posizioni vengono eliminate dopo ${c.giorni} ${c.giorni === 1 ? "giorno" : "giorni"}. Foto e orari restano nel gestionale.`),
+      el("li", {}, "Nella scheda del turno vedi sempre se la posizione è condivisa.")),
+    el("p", { class: "tenue" }, "Per domande, o per vedere i dati che ti riguardano, rivolgiti ai responsabili."),
+    errore,
+    el("button", { class: "primario", onclick: async (e) => {
+      const b = e.currentTarget;
+      b.disabled = true;
+      try { await chiama("informativa"); await aggiorna(); } catch (x) { errore.textContent = x.message; b.disabled = false; }
+    } }, "Ho letto"),
+    el("button", { class: "testo", onclick: esci }, "Esci dall'app")));
 }
 
 function vistaTurni() {
@@ -189,10 +222,13 @@ function vistaStorico() {
 
 function disegna() {
   if (!dati) return mostraAccesso();
+  if (dati.controllo.attivo && !dati.controllo.informativa) return mostraInformativa();
   const voce = (id, nome) => el("button", { "aria-current": scheda === id ? "page" : null, onclick: () => { scheda = id; disegna(); scrollTo(0, 0); } }, nome);
   schermo.replaceChildren(
-    el("header", { class: "testata" }, el("h1", {}, scheda === "turni" ? "I tuoi turni" : "Storico"), el("button", { onclick: ricarica }, "Aggiorna")),
-    el("p", { class: "tenue" }, dati.operatore.nome),
+    el("header", { class: "testata" }, el("img", { src: "icone/logo.png", alt: "" }),
+      el("div", {}, el("h1", {}, scheda === "turni" ? "I tuoi turni" : "Storico"), el("p", { class: "tenue" }, dati.operatore.nome)),
+      el("button", { onclick: ricarica }, "Aggiorna")),
+    riquadroVerifica() ?? "",
     el("div", { class: "contenuto" }, scheda === "turni" ? vistaTurni() : vistaStorico(), riquadroInstalla()),
     el("button", { class: "testo", onclick: esci }, "Esci dall'app"),
     el("nav", { "aria-label": "Sezioni" }, voce("turni", "Turni"), voce("storico", "Storico")));
@@ -200,7 +236,9 @@ function disegna() {
 
 async function esci() {
   if (!confirm("Vuoi uscire? Per rientrare serve la password.")) return;
+  await sorveglianza.invia();
   try { await chiama("esci"); } catch { /* si esce comunque dal telefono */ }
+  sorveglianza.ferma();
   memoria.scrivi(null);
   dati = null;
   mostraAccesso();
@@ -241,6 +279,7 @@ function leggiPosizione() {
 const TESTI = {
   IN: { titolo: "Registra entrata", fatto: "Entrata registrata" },
   OUT: { titolo: "Registra uscita", fatto: "Uscita registrata" },
+  VERIFICA: { titolo: "Invia la verifica", fatto: "Verifica inviata" },
   EXTRA: { titolo: "Aggiungi una foto", fatto: "Foto inviata" },
 };
 
@@ -270,7 +309,7 @@ function apriTimbra(t, tipo) {
   });
 
   function aggiornaConferma() {
-    conferma.disabled = invio || !posizione || (tipo === "EXTRA" && !foto);
+    conferma.disabled = invio || !posizione || ((tipo === "EXTRA" || tipo === "VERIFICA") && !foto);
   }
   async function cercaPosizione() {
     const n = ++lettura;
@@ -299,12 +338,13 @@ function apriTimbra(t, tipo) {
     errore.textContent = "";
     const f = new FormData();
     f.set("id_turno", t.id);
-    if (tipo !== "EXTRA") f.set("tipo", tipo);
+    if (tipo === "IN" || tipo === "OUT") f.set("tipo", tipo);
     if (nota) f.set("nota", nota.value);
     if (posizione.lat != null) { f.set("lat", posizione.lat); f.set("lon", posizione.lon); }
     if (foto) f.set("foto", foto, "foto.jpg");
     try {
-      await chiama(tipo === "EXTRA" ? "foto" : "timbra", f, 60000);
+      if (tipo === "OUT") await sorveglianza.invia(); // gli ultimi spostamenti prima di chiudere il turno
+      await chiama({ EXTRA: "foto", VERIFICA: "verifica" }[tipo] ?? "timbra", f, 60000);
       pannello.close();
       avvisa(TESTI[tipo].fatto);
       await ricarica();
@@ -321,7 +361,9 @@ function apriTimbra(t, tipo) {
     el("p", { class: "tenue" }, `${t.postazione}, ${nomeGiorno(t.giorno).toLowerCase()}`),
     el("div", { class: "gruppo" }, anteprima, scelta, scatta, nota ? el("div", {}, el("label", { for: "nota", style: "margin-top:4px" }, "Nota (facoltativa)"), nota) : null, riquadroGps, errore, conferma,
       el("button", { type: "button", class: "testo", onclick: () => pannello.close() }, "Annulla")),
-    el("p", { class: "tenue piccolo", style: "margin-top:12px" }, "La posizione viene letta solo adesso, mentre registri. L'app non ti segue durante il turno."));
+    el("p", { class: "tenue piccolo", style: "margin-top:12px" }, dati.controllo.attivo
+      ? "Tra l'entrata e l'uscita la posizione è condivisa con i responsabili. Fuori dal turno non viene letta."
+      : "La posizione viene letta solo adesso, mentre registri. L'app non ti segue durante il turno."));
   pannello.oncancel = (e) => { if (invio) e.preventDefault(); };
   pannello.showModal();
   cercaPosizione();

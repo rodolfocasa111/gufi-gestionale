@@ -389,6 +389,180 @@ def estrai_ore_t(r):
     return calcola_ore(r.get('ora_inizio_prevista', '00:00'), r.get('ora_fine_prevista', '00:00'))
 
 # --- FUNZIONI VISTA SETTIMANALE DIPENDENTE ---
+# --- CONTROLLO IN TEMPO REALE (posizioni e verifiche inviate dall'app operatori) ---
+MINUTI_SEGNALE_ASSENTE = 10
+MINUTI_RISPOSTA_VERIFICA = 15
+
+def leggi_posizioni(id_turno):
+    righe, inizio = [], 0
+    while True:
+        blocco = supabase.table("app_posizioni").select("quando,lat,lon,precisione,distanza").eq("id_turno", id_turno).order("quando").range(inizio, inizio + 999).execute().data
+        righe += blocco
+        if len(blocco) < 1000:
+            break
+        inizio += 1000
+    df = pd.DataFrame(righe, columns=["quando", "lat", "lon", "precisione", "distanza"])
+    df["quando"] = pd.to_datetime(df["quando"], format="ISO8601", utc=True).dt.tz_convert(FUSO_ITALIA)
+    return df
+
+def ora_timbratura(valore):
+    try:
+        return datetime.strptime(" ".join(str(valore).split()), "%d/%m/%Y %H:%M:%S").replace(tzinfo=FUSO_ITALIA)
+    except ValueError:
+        return None
+
+def fuori_zona(df, raggio):
+    """La precisione del GPS viene tolta dalla distanza, per non segnalare chi è al suo posto con un segnale debole."""
+    return (pd.to_numeric(df["distanza"], errors="coerce") - df["precisione"]) > raggio
+
+def eventi_turno(df, entrata, fine, raggio, minuti_verifica, verifiche):
+    """Elenco cronologico: segnale mancante, uscite dalla zona e verifiche di presenza."""
+    eventi = []
+    tempi = [entrata] + list(df["quando"]) + [fine]
+    for a, b in zip(tempi, tempi[1:]):
+        minuti = int((b - a).total_seconds() // 60)
+        if minuti >= MINUTI_SEGNALE_ASSENTE:
+            eventi.append((a, "🔴 Segnale assente", f"dalle {a:%H:%M} alle {b:%H:%M} ({minuti} minuti)"))
+    fuori = fuori_zona(df, raggio)
+    for _, gruppo in df[fuori].groupby((fuori != fuori.shift()).cumsum()[fuori]):
+        a, b = gruppo["quando"].iloc[0], gruppo["quando"].iloc[-1]
+        eventi.append((a, "🟠 Lontano dalla postazione", f"dalle {a:%H:%M} alle {b:%H:%M}, fino a {int(gruppo['distanza'].max())} metri"))
+    fatte = {v["numero"]: v for v in verifiche}
+    numero = 1
+    while entrata + timedelta(minutes=numero * minuti_verifica) <= fine:
+        dovuta = entrata + timedelta(minutes=numero * minuti_verifica)
+        v = fatte.get(numero)
+        if v:
+            quando = pd.to_datetime(v["quando"], utc=True).tz_convert(FUSO_ITALIA)
+            dist = "posizione non rilevata" if v["distanza"] is None else f"a {v['distanza']} metri"
+            eventi.append((quando, "🟢 Verifica eseguita", f"alle {quando:%H:%M}, {dist}"))
+        elif dovuta + timedelta(minutes=MINUTI_RISPOSTA_VERIFICA) <= fine:
+            eventi.append((dovuta, "🔴 Verifica mancata", f"richiesta alle {dovuta:%H:%M}"))
+        numero += 1
+    return sorted(eventi, key=lambda e: e[0])
+
+def turni_con_entrata():
+    """Turni recenti con l'entrata registrata, letti al momento."""
+    res = supabase.table("turni").select("*").neq("check_in_effettivo", "").order("created_at", desc=True).limit(1000).execute()
+    minimo = data_italiana() - timedelta(days=30)
+    righe = []
+    for t in res.data:
+        entrata, giorno = ora_timbratura(t.get("check_in_effettivo")), analizza_data_completa(t.get("data"))
+        if entrata and giorno and giorno >= minimo:
+            righe.append({**t, "entrata": entrata, "giorno": giorno, "uscita": ora_timbratura(t.get("check_out_effettivo"))})
+    return sorted(righe, key=lambda t: t["entrata"], reverse=True)
+
+def nome_turno(t):
+    return f"{t['cognome_guardia'] or t['id_guardia']} — {nome_postazione_da_id(t['id_postazione'])}"
+
+@st.fragment(run_every=30)
+def riquadro_in_servizio(imp):
+    adesso = ora_italiana()
+    in_servizio = [t for t in turni_con_entrata() if not timbrato(t.get("check_out_effettivo")) and t["giorno"] >= data_italiana() - timedelta(days=1)]
+    st.markdown(f"#### In servizio adesso: {len(in_servizio)}")
+    st.caption(f"Aggiornato alle {adesso:%H:%M:%S}. Si aggiorna da solo ogni 30 secondi.")
+    if not in_servizio:
+        st.info("Nessun operatore ha un turno aperto.")
+        return
+    righe, punti = [], []
+    for t in in_servizio:
+        u = supabase.table("app_posizioni").select("quando,lat,lon,precisione,distanza").eq("id_turno", t["id_turno"]).order("quando", desc=True).limit(1).execute().data
+        if not u:
+            stato, visto, dist = "⚪ Nessuna posizione dall'app", "-", None
+        else:
+            u = u[0]
+            quando = pd.to_datetime(u["quando"], utc=True).tz_convert(FUSO_ITALIA)
+            minuti, visto, dist = (adesso - quando).total_seconds() / 60, f"{quando:%H:%M}", u["distanza"]
+            if minuti >= MINUTI_SEGNALE_ASSENTE:
+                stato = f"🔴 Segnale assente da {int(minuti)} minuti"
+            elif dist is not None and dist - u["precisione"] > imp["raggio_metri"]:
+                stato = "🟠 Lontano dalla postazione"
+            else:
+                stato = "🟢 In zona" if dist is not None else "⚪ Manca il punto della postazione"
+            punti.append({"lat": u["lat"], "lon": u["lon"]})
+        righe.append({"Operatore": t["cognome_guardia"], "Postazione": nome_postazione_da_id(t["id_postazione"]), "Entrata": f"{t['entrata']:%H:%M}",
+                      "Stato": stato, "Ultima posizione": visto, "Distanza (m)": dist})
+    st.dataframe(pd.DataFrame(righe), use_container_width=True, hide_index=True)
+    if punti:
+        st.map(pd.DataFrame(punti), size=20, color="#1f77b4")
+
+def pagina_controllo(adm):
+    st.subheader("📡 Controllo in Tempo Reale")
+    try:
+        imp = supabase.table("app_impostazioni").select("*").eq("id", 1).execute().data[0]
+    except Exception:
+        st.info("Questa sezione si attiva quando l'app operatori viene collegata al database.")
+        return
+    tab_ora, tab_turno, tab_luoghi, tab_imp = st.tabs(["In servizio", "Dettaglio turno", "Punti delle postazioni", "Impostazioni"])
+
+    with tab_ora:
+        if not imp["attivo"]:
+            st.warning("Il controllo della posizione è spento. Si accende dalla scheda Impostazioni.")
+        riquadro_in_servizio(imp)
+
+    with tab_turno:
+        scelte = {f"{t['giorno']:%d/%m/%Y} — {nome_turno(t)} ({t['id_turno']})": t for t in turni_con_entrata()}
+        scelta = st.selectbox("Turno (ultimi 30 giorni)", list(scelte), index=None, placeholder="Scegli un turno")
+        if scelta:
+            t = scelte[scelta]
+            df = leggi_posizioni(t["id_turno"])
+            verifiche = supabase.table("app_controlli").select("*").eq("id_turno", t["id_turno"]).order("numero").execute().data
+            fine = t["uscita"] or ora_italiana()
+            st.markdown(f"Entrata **{t['entrata']:%H:%M}**, uscita **{f'{fine:%H:%M}' if t['uscita'] else 'non registrata'}**, posizioni ricevute **{len(df)}**")
+            if df.empty and not verifiche:
+                st.info("Per questo turno l'app non ha inviato posizioni.")
+            else:
+                if not df.empty:
+                    mappa = df[["lat", "lon"]].assign(colore=["#d9534f" if f else "#1f77b4" for f in fuori_zona(df, imp["raggio_metri"])])
+                    st.map(mappa, color="colore", size=8)
+                    st.caption("In blu le posizioni in zona, in rosso quelle lontane dalla postazione.")
+                eventi = eventi_turno(df, t["entrata"], fine, imp["raggio_metri"], imp["minuti_controllo"], verifiche)
+                if eventi:
+                    st.dataframe(pd.DataFrame([{"Evento": e[1], "Quando": e[2]} for e in eventi]), use_container_width=True, hide_index=True)
+                else:
+                    st.success("Nessuna anomalia: segnale continuo e operatore sempre in zona.")
+                colonne = st.columns(3)
+                for i, v in enumerate(verifiche):
+                    colonne[i % 3].image(v["foto"], caption=f"Verifica {v['numero']}", use_container_width=True)
+
+    with tab_luoghi:
+        st.write("Il punto della postazione serve a calcolare la distanza dell'operatore. Se manca, si usa la posizione registrata all'entrata.")
+        luoghi = {l["id_postazione"]: l for l in supabase.table("app_luoghi").select("*").execute().data}
+        nomi = {f"{'✅' if str(r['id_postazione']).strip() in luoghi else '⬜'} {r['nome_cliente']} ({r['id_postazione']})": str(r["id_postazione"]).strip() for _, r in df_post.iterrows()}
+        scelta_l = st.selectbox("Postazione", list(nomi), key="luogo_sel") if nomi else None
+        if scelta_l:
+            id_l = nomi[scelta_l]
+            att = luoghi.get(id_l)
+            with st.form(f"form_luogo_{id_l}"):
+                coord = st.text_input("Coordinate", value=f"{att['lat']}, {att['lon']}" if att else "", placeholder="41.123456, 14.123456",
+                                      help="In Google Maps, dal computer: clic destro sul punto e clic sulle coordinate per copiarle.")
+                if st.form_submit_button("Salva il punto", type="primary"):
+                    m = re.fullmatch(r"\s*(-?\d{1,2}\.\d+)\s*,\s*(-?\d{1,3}\.\d+)\s*", coord)
+                    if not m or abs(float(m[1])) > 90 or abs(float(m[2])) > 180:
+                        st.error("Scrivi le coordinate così: 41.123456, 14.123456")
+                    else:
+                        supabase.table("app_luoghi").upsert({"id_postazione": id_l, "lat": float(m[1]), "lon": float(m[2])}).execute()
+                        registra_log(adm["nome"], "PUNTO_POSTAZIONE", f"Punto di {id_l}: {coord.strip()}")
+                        st.rerun()
+            if att:
+                st.map(pd.DataFrame([{"lat": att["lat"], "lon": att["lon"]}]), size=imp["raggio_metri"])
+
+    with tab_imp:
+        st.warning("La legge italiana (art. 4 dello Statuto dei Lavoratori) chiede un accordo sindacale o l'autorizzazione dell'Ispettorato del Lavoro prima di accendere il controllo, oltre all'informativa agli operatori.")
+        with st.form("form_controllo"):
+            attivo = st.toggle("Controllo della posizione durante il turno", value=imp["attivo"])
+            conferma = st.checkbox("Confermo di avere l'accordo o l'autorizzazione e di aver consegnato l'informativa agli operatori", value=imp["attivo"])
+            minuti = st.number_input("Una verifica con foto ogni (minuti)", 30, 480, imp["minuti_controllo"], step=30, help="Cambialo quando nessuno è in servizio: vale anche per i turni già iniziati.")
+            raggio = st.number_input("Distanza massima dalla postazione (metri)", 50, 5000, imp["raggio_metri"], step=50)
+            giorni = st.number_input("Conserva le posizioni per (giorni)", 1, 180, imp["giorni_conservazione"])
+            if st.form_submit_button("Salva", type="primary"):
+                if attivo and not conferma:
+                    st.error("Per accendere il controllo serve la conferma qui sopra.")
+                else:
+                    supabase.table("app_impostazioni").update({"attivo": attivo, "minuti_controllo": int(minuti), "raggio_metri": int(raggio), "giorni_conservazione": int(giorni)}).eq("id", 1).execute()
+                    registra_log(adm["nome"], "IMPOSTAZIONI_CONTROLLO", f"attivo={attivo}, verifica ogni {minuti} min, raggio {raggio} m, conservazione {giorni} giorni")
+                    st.rerun()
+
 def turni_del_dipendente(id_guardia, cognome):
     if df_turni.empty:
         return df_turni.iloc[0:0].copy()
@@ -796,6 +970,7 @@ if st.session_state["ruolo"] == "admin":
         "Seleziona Sezione:",
         [
             "🏢 Vista Postazione (Controllo Settimanale)",
+            "📡 Controllo in Tempo Reale",
             "👤 Posizioni Dipendente (Settimana)",
             "📅 Gestione Turni per Postazione",
             "📊 File Recap & Controllo Postazioni",
@@ -1467,6 +1642,10 @@ if st.session_state["ruolo"] == "admin":
                     st.success(f"✅ Eliminati {len(sel_db)} operatori senza cognome.")
                     time.sleep(0.8)
                     st.rerun()
+
+    # CONTROLLO IN TEMPO REALE (dati dell'app operatori)
+    elif menu_admin == "📡 Controllo in Tempo Reale":
+        pagina_controllo(adm)
 
     # 9. AUDIT LOG
     elif menu_admin == "🛡️ Registro Modifiche (Audit Log)":
