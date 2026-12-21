@@ -7,6 +7,10 @@ from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 import urllib.parse
 import io
+import hashlib
+import hmac
+import secrets
+from streamlit_js_eval import get_geolocation
 from PIL import Image, ImageOps
 from supabase import create_client
 
@@ -34,15 +38,15 @@ BUCKET_FOTO = "foto-turni"
 # --- CONFIGURAZIONI & SICUREZZA ---
 TIMEOUT_MINUTI = 15
 
-# Le password possono essere messe in st.secrets (ADMIN_PWD_TIZIANA, ADMIN_PWD_RINO).
-# Se non presenti nei secrets, viene usato il valore di riserva qui sotto.
+# Le password dei responsabili stanno SOLO in st.secrets (ADMIN_PWD_TIZIANA, ADMIN_PWD_RINO).
+# Il codice è pubblico su GitHub: non scrivere mai qui una password, nemmeno di riserva.
 CREDENZIALI_ADMIN = {
     "tiziana": {
-        "password": st.secrets.get("ADMIN_PWD_TIZIANA", "admin2026!"),
+        "password": str(st.secrets.get("ADMIN_PWD_TIZIANA", "")).strip(),
         "nome": "Tiziana (Direttore Generale Supremo \"MASTO\")"
     },
     "rino": {
-        "password": st.secrets.get("ADMIN_PWD_RINO", "admin2026!"),
+        "password": str(st.secrets.get("ADMIN_PWD_RINO", "")).strip(),
         "nome": "Rino (Capo Reparto)"
     }
 }
@@ -68,6 +72,30 @@ if "autenticato" not in st.session_state:
 
 def pulisci_nome(testo):
     return re.sub(r'[^a-zA-Z0-9_-]', '_', str(testo).strip())
+
+# --- PASSWORD DIPENDENTI (salvate cifrate, non più leggibili) ---
+PBKDF2_GIRI = 600000
+
+def cifra_password(pwd):
+    sale = secrets.token_hex(16)
+    impronta = hashlib.pbkdf2_hmac("sha256", pwd.encode(), bytes.fromhex(sale), PBKDF2_GIRI).hex()
+    return f"pbkdf2${PBKDF2_GIRI}${sale}${impronta}"
+
+def password_cifrata(valore):
+    return isinstance(valore, str) and valore.startswith("pbkdf2$")
+
+def password_corretta(pwd, registrata):
+    # Senza password registrata non si entra: va impostata da un responsabile
+    if not pwd or not isinstance(registrata, str) or not registrata.strip():
+        return False
+    if password_cifrata(registrata):
+        try:
+            _, giri, sale, impronta = registrata.split("$")
+            calcolata = hashlib.pbkdf2_hmac("sha256", pwd.encode(), bytes.fromhex(sale), int(giri)).hex()
+        except ValueError:
+            return False
+        return hmac.compare_digest(calcolata, impronta)
+    return hmac.compare_digest(pwd.encode(), registrata.strip().encode())
 
 def registra_log(autore, azione, dettagli):
     adesso_str = ora_italiana().strftime("%d/%m/%Y %H:%M:%S")
@@ -223,11 +251,12 @@ def comprimi_foto(file_bytes):
     try:
         img = Image.open(io.BytesIO(file_bytes))
         img = ImageOps.exif_transpose(img)
+        exif = img.getexif()
         if img.mode != "RGB":
             img = img.convert("RGB")
         img.thumbnail((FOTO_LATO_MAX, FOTO_LATO_MAX))
         buffer = io.BytesIO()
-        img.save(buffer, format="JPEG", quality=FOTO_QUALITA_JPEG, optimize=True)
+        img.save(buffer, format="JPEG", quality=FOTO_QUALITA_JPEG, optimize=True, exif=exif)
         compressa = buffer.getvalue()
         return compressa if len(compressa) < len(file_bytes) else file_bytes
     except Exception:
@@ -247,7 +276,7 @@ def elenca_tutte_le_foto(percorso=""):
     return foto
 
 # --- SALVATAGGIO FOTO CON STRUTTURA REALE ---
-def salva_foto_su_storage(file_foto, giorno_data, nome_postazione, id_guardia, nome_guardia, id_turno, tipo_timbratura):
+def salva_foto_su_storage(file_foto, giorno_data, nome_postazione, id_guardia, nome_guardia, id_turno, tipo_timbratura, gps):
     cartella_operatore = pulisci_nome(f"{id_guardia}_{nome_guardia}")
     giorno_str = giorno_data.strftime("%Y-%m-%d") if isinstance(giorno_data, (date, datetime)) else data_italiana().strftime("%Y-%m-%d")
     cartella_data = giorno_str
@@ -255,7 +284,7 @@ def salva_foto_su_storage(file_foto, giorno_data, nome_postazione, id_guardia, n
 
     data_ora_scatto = ora_italiana()
     orario_str = data_ora_scatto.strftime('%H-%M-%S')
-    gps_info = "41.229565_14.508582"
+    gps_info = gps.replace(", ", "_") if gps != GPS_ASSENTE else "ND"
 
     nome_file = f"Turno_{pulisci_nome(id_turno)}_{tipo_timbratura}_Data_{giorno_str}_Ore_{orario_str}_GPS_{gps_info}.jpg"
     path_remoto = f"{cartella_operatore}/{cartella_data}/{cartella_posizione}/{nome_file}"
@@ -296,6 +325,31 @@ def lista_storage(percorso="", pagina=1000):
             break
         inizio += pagina
     return tutti
+
+# --- POSIZIONE GPS REALE DEL TELEFONO ---
+GPS_ASSENTE = "Non rilevata"
+GPS_VALIDITA_SEC = 600
+
+def rileva_gps():
+    """Chiede la posizione al telefono. Restituisce (coordinate o GPS_ASSENTE, scaduta)."""
+    giro = st.session_state.setdefault("gps_giro", 0)
+    risposta = get_geolocation(component_key=f"gps_{giro}")
+    coords = (risposta or {}).get("coords")
+    if coords:
+        eta = time.time() - float(risposta.get("timestamp") or 0) / 1000
+        testo = f"{coords['latitude']:.6f}, {coords['longitude']:.6f}"
+        scaduta = eta > GPS_VALIDITA_SEC
+        if scaduta:
+            st.info("📍 La posizione rilevata è vecchia: premi «Rileva di nuovo la posizione».")
+        else:
+            st.success(f"📍 Posizione rilevata: {testo} (precisione circa {coords.get('accuracy') or 0:.0f} m)")
+    else:
+        testo, scaduta = GPS_ASSENTE, False
+        st.warning("📍 Posizione non rilevata: attiva il GPS e consenti la posizione nel browser. Se timbri adesso, il turno risulterà senza posizione.")
+    if st.button("🔄 Rileva di nuovo la posizione", key="btn_gps"):
+        st.session_state["gps_giro"] = giro + 1
+        st.rerun()
+    return testo, scaduta
 
 def calcola_ore(ora_inizio, ora_fine):
     try:
@@ -442,9 +496,11 @@ if not st.session_state["autenticato"]:
                     trovato = df_dip[df_dip['cognome'].astype(str).str.strip().str.lower() == val_cognome]
 
                     if not trovato.empty:
-                        record_dip = trovato.iloc[0]
-                        pwd_registrata = str(record_dip.get('password', 'gufi2026!')).strip()
-                        if val_pwd == pwd_registrata:
+                        # Con cognomi uguali entra chi ha la password corrispondente
+                        record_dip = next((r for _, r in trovato.iterrows() if password_corretta(val_pwd, r.get('password'))), None)
+                        if record_dip is not None:
+                            if not password_cifrata(record_dip['password']):
+                                supabase.table("dipendenti").update({"password": cifra_password(val_pwd)}).eq("id_guardia", record_dip['id_guardia']).execute()
                             st.session_state["autenticato"] = True
                             st.session_state["ruolo"] = "operatore"
                             st.session_state["utente_corrente"] = {
@@ -465,7 +521,10 @@ if not st.session_state["autenticato"]:
                 adm_pwd = st.text_input("Password:", type="password")
                 btn_adm = st.form_submit_button("Accedi al Pannello Admin", type="primary", use_container_width=True)
                 if btn_adm:
-                    if adm_pwd == CREDENZIALI_ADMIN[adm_user]["password"]:
+                    pwd_admin = CREDENZIALI_ADMIN[adm_user]["password"]
+                    if not pwd_admin:
+                        st.error(f"Accesso non configurato: imposta ADMIN_PWD_{adm_user.upper()} nei Secrets di Streamlit.")
+                    elif password_corretta(adm_pwd.strip(), pwd_admin):
                         st.session_state["autenticato"] = True
                         st.session_state["ruolo"] = "admin"
                         st.session_state["utente_corrente"] = {
@@ -531,6 +590,8 @@ if st.session_state["ruolo"] == "operatore":
             st.success("🎉 Non ci sono turni da completare! Tutti i turni svolti sono stati archiviati regolarmente nello Storico.")
         else:
             giorno_precedente = None
+            gps_attuale, gps_scaduta = rileva_gps()
+            gps_ora = GPS_ASSENTE if gps_scaduta else gps_attuale
 
             for _, t in turni_attivi.iterrows():
                 d_attuale = t.get('data_dt')
@@ -589,18 +650,18 @@ if st.session_state["ruolo"] == "operatore":
                                 st.button("✅ Check-in già eseguito", disabled=True, key=f"btn_dis_in_{id_t}", use_container_width=True)
                             else:
                                 with st.form(f"form_in_{id_t}"):
-                                    st.text_input("📍 Posizione GPS (Certificata Automaticamente):", value="41.229565, 14.508582", disabled=True, key=f"gps_in_{id_t}")
+                                    st.caption(f"📍 Posizione che verrà registrata: {gps_ora}")
                                     foto_in = st.file_uploader("Foto Entrata Postazione:", type=["jpg", "jpeg", "png"], key=f"fin_{id_t}")
 
                                     if st.form_submit_button("✅ Conferma Check-in", type="primary", use_container_width=True):
                                         ad_str = ora_italiana().strftime("%d/%m/%Y %H:%M:%S")
                                         update_data = {
                                             "check_in_effettivo": ad_str,
-                                            "gps_check_in": "41.229565, 14.508582",
+                                            "gps_check_in": gps_ora,
                                             "registrato_da": f"{op['nome']} (Check-in)"
                                         }
                                         if foto_in:
-                                            foto_url = salva_foto_su_storage(foto_in, data_oggettiva, nome_posto, op['id'], op['nome'], id_t, "IN")
+                                            foto_url = salva_foto_su_storage(foto_in, data_oggettiva, nome_posto, op['id'], op['nome'], id_t, "IN", gps_ora)
                                             update_data["foto_postazione"] = foto_url
 
                                         supabase.table("turni").update(update_data).eq("id_turno", id_t).execute()
@@ -614,18 +675,18 @@ if st.session_state["ruolo"] == "operatore":
                                 st.button("🔴 Check-out già eseguito", disabled=True, key=f"btn_dis_out_{id_t}", use_container_width=True)
                             else:
                                 with st.form(f"form_out_{id_t}"):
-                                    st.text_input("📍 Posizione GPS (Certificata Automaticamente):", value="41.229565, 14.508582", disabled=True, key=f"gps_out_{id_t}")
+                                    st.caption(f"📍 Posizione che verrà registrata: {gps_ora}")
                                     foto_out = st.file_uploader("Foto Uscita / Consegna:", type=["jpg", "jpeg", "png"], key=f"fout_{id_t}")
 
                                     if st.form_submit_button("🔴 Conferma Check-out", type="primary", use_container_width=True):
                                         ad_str = ora_italiana().strftime("%d/%m/%Y %H:%M:%S")
                                         update_data = {
                                             "check_out_effettivo": ad_str,
-                                            "gps_check_out": "41.229565, 14.508582",
+                                            "gps_check_out": gps_ora,
                                             "registrato_da": f"{op['nome']} (Check-out)"
                                         }
                                         if foto_out:
-                                            foto_url = salva_foto_su_storage(foto_out, data_oggettiva, nome_posto, op['id'], op['nome'], id_t, "OUT")
+                                            foto_url = salva_foto_su_storage(foto_out, data_oggettiva, nome_posto, op['id'], op['nome'], id_t, "OUT", gps_ora)
                                             update_data["foto_postazione"] = foto_url
 
                                         supabase.table("turni").update(update_data).eq("id_turno", id_t).execute()
@@ -641,7 +702,7 @@ if st.session_state["ruolo"] == "operatore":
 
                                 if st.form_submit_button("📤 Carica Foto Extra su Cloud", type="primary", use_container_width=True):
                                     if foto_extra:
-                                        salva_foto_su_storage(foto_extra, data_oggettiva, nome_posto, op['id'], op['nome'], f"{id_t}_{pulisci_nome(desc_extra)}", "EXTRA")
+                                        salva_foto_su_storage(foto_extra, data_oggettiva, nome_posto, op['id'], op['nome'], f"{id_t}_{pulisci_nome(desc_extra)}", "EXTRA", gps_ora)
                                         registra_log(op["nome"], "CARICAMENTO_FOTO_EXTRA", f"Turno {id_t} - {nome_posto}")
                                         st.success("✅ Foto extra caricata correttamente!")
                                     else:
@@ -962,15 +1023,17 @@ if st.session_state["ruolo"] == "admin":
                         mod_nome = st.text_input("Nome:", value=str(riga_g.get('nome', '')))
                     with cm2:
                         mod_email = st.text_input("Email:", value=str(riga_g.get('email', '')))
-                        mod_pwd = st.text_input("Nuova Password:", value=str(riga_g.get('password', 'gufi2026!')))
+                        mod_pwd = st.text_input("Nuova Password (lascia vuoto per non cambiarla):", value="", type="password")
 
                     if st.form_submit_button("💾 Salva Modifiche su Cloud", type="primary"):
-                        supabase.table("dipendenti").update({
+                        dati_mod = {
                             "cognome": mod_cognome.strip(),
                             "nome": mod_nome.strip(),
-                            "email": mod_email.strip(),
-                            "password": mod_pwd.strip()
-                        }).eq("id_guardia", id_g_mod).execute()
+                            "email": mod_email.strip()
+                        }
+                        if mod_pwd.strip():
+                            dati_mod["password"] = cifra_password(mod_pwd.strip())
+                        supabase.table("dipendenti").update(dati_mod).eq("id_guardia", id_g_mod).execute()
                         registra_log(adm["nome"], "MODIFICA_DIPENDENTE", f"Aggiornato {mod_cognome} ({id_g_mod})")
                         st.success("Dati aggiornati su Cloud!")
                         st.rerun()
@@ -984,18 +1047,20 @@ if st.session_state["ruolo"] == "admin":
                     nuovo_nome = st.text_input("Nome")
                 with c_d2:
                     nuova_email = st.text_input("Email")
-                    nuova_pwd = st.text_input("Password Iniziale", value="gufi2026!")
+                    nuova_pwd = st.text_input("Password Iniziale (almeno 6 caratteri)", type="password")
 
                 if st.form_submit_button("💾 Salva Nuovo Dipendente", type="primary"):
                     if not nuovo_cognome.strip():
                         st.error("Il cognome è obbligatorio.")
+                    elif len(nuova_pwd.strip()) < 6:
+                        st.error("Scegli una password iniziale di almeno 6 caratteri.")
                     else:
                         supabase.table("dipendenti").insert({
                             "id_guardia": nuovo_id_g.strip(),
                             "cognome": nuovo_cognome.strip(),
                             "nome": nuovo_nome.strip(),
                             "email": nuova_email.strip(),
-                            "password": nuova_pwd.strip()
+                            "password": cifra_password(nuova_pwd.strip())
                         }).execute()
                         registra_log(adm["nome"], "AGGIUNGI_DIPENDENTE", f"Creato {nuovo_cognome} ({nuovo_id_g})")
                         st.success(f"Dipendente {nuovo_cognome} registrato!")
