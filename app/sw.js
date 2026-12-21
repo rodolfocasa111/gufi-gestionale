@@ -1,5 +1,5 @@
 // Tiene in memoria solo i file dell'app, così si apre anche con poca rete. I dati arrivano sempre dal server.
-const VERSIONE = "gufi-2";
+const VERSIONE = "gufi-3";
 const FILE = ["./", "index.html", "stile.css", "config.js", "sorveglianza.js", "app.js", "manifest.webmanifest", "icone/icona-192.png", "icone/logo.png", "font/barlow-condensed-600.woff2"];
 
 self.addEventListener("install", (e) => {

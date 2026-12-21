@@ -195,6 +195,8 @@ function leggiGps(form: FormData) {
   return `${lat.toFixed(6)}, ${lon.toFixed(6)}`;
 }
 
+const notaGps = (form: FormData) => (testo(form.get("simulata")) ? " - POSIZIONE FALSIFICATA dal telefono" : "");
+
 async function leggiFoto(form: FormData) {
   const f = form.get("foto");
   if (!(f instanceof File) || f.size === 0) return null;
@@ -260,7 +262,7 @@ async function timbra(op: Operatore, form: FormData) {
     where id_turno = ${t.id_turno} and coalesce(trim(${sql(colOra)}), '') in ('', 'None')
     returning id_turno`;
   if (!fatto.length) throw new Errore(409, `${entrata ? "Entrata" : "Uscita"} già registrata.`);
-  await registraLog(op.nome, entrata ? "TIMBRATURA_CHECKIN" : "TIMBRATURA_CHECKOUT", `Turno ${t.id_turno} - ${t.posto} (app)`);
+  await registraLog(op.nome, entrata ? "TIMBRATURA_CHECKIN" : "TIMBRATURA_CHECKOUT", `Turno ${t.id_turno} - ${t.posto} (app)${notaGps(form)}`);
   return { ora, gps };
 }
 
@@ -317,7 +319,9 @@ async function statoControllo(op: Operatore) {
     const [fatta] = await sql`select 1 from app_controlli where id_turno = ${t.id_turno} and numero = ${v.numero}`;
     if (!fatta) aperta = { numero: v.numero, minuti: Math.max(1, Math.floor(v.restano)) };
   }
-  return { ...base, id_turno: t.id_turno, verifica: aperta };
+  const minuti = imp.minuti_controllo;
+  const prossima = { numero: v.numero + 1, tra_secondi: Math.round((t.entrata.getTime() + (v.numero + 1) * minuti * 60000 - Date.now()) / 1000) };
+  return { ...base, id_turno: t.id_turno, verifica: aperta, prossima };
 }
 
 function metri(lat1: number, lon1: number, lat2: number, lon2: number) {
@@ -342,7 +346,7 @@ async function salvaPosizioni(op: Operatore, corpo: Record<string, unknown>) {
     if (![lat, lon, fa, pr].every(Number.isFinite) || Math.abs(lat) > 90 || Math.abs(lon) > 180 || fa < 0) return [];
     const quando = new Date(adesso - fa * 1000);
     if (quando < t.entrata) return []; // mai prima dell'entrata
-    return [{ id_turno: t.id_turno, id_guardia: op.id, quando, lat, lon, precisione: Math.min(99999, Math.round(Math.abs(pr))), distanza: distanzaDa(t, lat, lon) }];
+    return [{ id_turno: t.id_turno, id_guardia: op.id, quando, lat, lon, precisione: Math.min(99999, Math.round(Math.abs(pr))), distanza: distanzaDa(t, lat, lon), simulata: p.simulata === true }];
   });
   if (righe.length) await sql`insert into app_posizioni ${sql(righe)} on conflict do nothing`;
   return { controllo: stato, salvati: righe.length };
@@ -363,7 +367,7 @@ async function rispondiVerifica(op: Operatore, form: FormData) {
   await sql`
     insert into app_controlli (id_turno, numero, id_guardia, foto, gps, distanza)
     values (${t.id_turno}, ${n}, ${op.id}, ${link}, ${gps}, ${Number.isFinite(lat) ? distanzaDa(t, lat, lon) : null}) on conflict do nothing`;
-  await registraLog(op.nome, "VERIFICA_PRESENZA", `Turno ${t.id_turno} - ${t.posto}, verifica ${n} (app)`);
+  await registraLog(op.nome, "VERIFICA_PRESENZA", `Turno ${t.id_turno} - ${t.posto}, verifica ${n} (app)${notaGps(form)}`);
   return { ok: true };
 }
 

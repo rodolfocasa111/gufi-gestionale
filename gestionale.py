@@ -395,12 +395,12 @@ MINUTI_SEGNALE_ASSENTE = 10
 def leggi_posizioni(id_turno):
     righe, inizio = [], 0
     while True:
-        blocco = supabase.table("app_posizioni").select("quando,lat,lon,precisione,distanza").eq("id_turno", id_turno).order("quando").range(inizio, inizio + 999).execute().data
+        blocco = supabase.table("app_posizioni").select("quando,lat,lon,precisione,distanza,simulata").eq("id_turno", id_turno).order("quando").range(inizio, inizio + 999).execute().data
         righe += blocco
         if len(blocco) < 1000:
             break
         inizio += 1000
-    df = pd.DataFrame(righe, columns=["quando", "lat", "lon", "precisione", "distanza"])
+    df = pd.DataFrame(righe, columns=["quando", "lat", "lon", "precisione", "distanza", "simulata"])
     df["quando"] = pd.to_datetime(df["quando"], format="ISO8601", utc=True).dt.tz_convert(FUSO_ITALIA)
     return df
 
@@ -422,6 +422,10 @@ def eventi_turno(df, entrata, fine, raggio, minuti_verifica, minuti_risposta, ve
         minuti = int((b - a).total_seconds() // 60)
         if minuti >= MINUTI_SEGNALE_ASSENTE:
             eventi.append((a, "🔴 Segnale assente", f"dalle {a:%H:%M} alle {b:%H:%M} ({minuti} minuti)"))
+    falsa = df["simulata"].astype(bool)
+    for _, gruppo in df[falsa].groupby((falsa != falsa.shift()).cumsum()[falsa]):
+        a, b = gruppo["quando"].iloc[0], gruppo["quando"].iloc[-1]
+        eventi.append((a, "🔴 Posizione falsificata", f"dalle {a:%H:%M} alle {b:%H:%M}: il telefono usa un'app che finge la posizione"))
     fuori = fuori_zona(df, raggio)
     for _, gruppo in df[fuori].groupby((fuori != fuori.shift()).cumsum()[fuori]):
         a, b = gruppo["quando"].iloc[0], gruppo["quando"].iloc[-1]
@@ -473,7 +477,7 @@ def riquadro_in_servizio(imp):
         return
     righe, punti = [], []
     for t in in_servizio:
-        u = supabase.table("app_posizioni").select("quando,lat,lon,precisione,distanza").eq("id_turno", t["id_turno"]).order("quando", desc=True).limit(1).execute().data
+        u = supabase.table("app_posizioni").select("quando,lat,lon,precisione,distanza,simulata").eq("id_turno", t["id_turno"]).order("quando", desc=True).limit(1).execute().data
         if not u:
             stato, visto, dist = "⚪ Nessuna posizione dall'app", "-", None
         else:
@@ -482,6 +486,8 @@ def riquadro_in_servizio(imp):
             minuti, visto, dist = (adesso - quando).total_seconds() / 60, f"{quando:%H:%M}", u["distanza"]
             if minuti >= MINUTI_SEGNALE_ASSENTE:
                 stato = f"🔴 Segnale assente da {int(minuti)} minuti"
+            elif u["simulata"]:
+                stato = "🔴 Posizione falsificata"
             elif dist is not None and dist - u["precisione"] > raggio_turno(t, imp, raggi):
                 stato = "🟠 Lontano dalla postazione"
             else:

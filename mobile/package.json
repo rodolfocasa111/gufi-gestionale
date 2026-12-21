@@ -1,0 +1,21 @@
+{
+  "name": "gufi-operatori",
+  "version": "1.0.0",
+  "private": true,
+  "description": "App nativa Android e iPhone degli operatori: contiene i file di ../app",
+  "scripts": {
+    "web": "node prepara.mjs",
+    "sync": "node prepara.mjs && cap sync"
+  },
+  "dependencies": {
+    "@capacitor-community/background-geolocation": "^2.0.1",
+    "@capacitor/android": "^9.2.0",
+    "@capacitor/core": "^9.2.0",
+    "@capacitor/ios": "^9.2.0",
+    "@capacitor/local-notifications": "^9.0.1"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^9.2.0",
+    "esbuild": "^0.28.2"
+  }
+}
