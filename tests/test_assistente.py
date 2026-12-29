@@ -1,0 +1,196 @@
+"""Prove dell'assistente turni con database e Claude finti: python -m pytest tests"""
+import io
+import json
+import sys
+import threading
+from datetime import date, timedelta
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+import anthropic
+import pytest
+from PIL import Image
+
+RADICE = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(RADICE))
+import assistente as a  # noqa: E402
+
+OGGI = date.today()
+G = lambda n: f"{OGGI + timedelta(days=n):%d/%m/%Y}"
+
+
+def dati():
+    def t(i, g, chi, cogn, post, da, al, cin=None):
+        return dict(id_turno=i, data=g, id_guardia=chi, cognome_guardia=cogn, id_postazione=post, ora_inizio_prevista=da,
+                    ora_fine_prevista=al, check_in_effettivo=cin, check_out_effettivo=None, registrato_da="x", foto_postazione=None,
+                    gps_check_in=None, gps_check_out=None, created_at="2026-01-01")
+    return {
+        "dipendenti": [dict(id_guardia=i, cognome=c, nome=n, email="", password="segreta") for i, c, n in
+                       (("G006", "Rotunno", "Giovanni"), ("G020", "Landi", "Massimo"), ("G027", "SANDRONI", "MARCO"))],
+        "postazioni": [dict(id_postazione="P031", nome_cliente="new eurodrilling", indirizzo_sede="San Vincenzo"),
+                       dict(id_postazione="P039", nome_cliente="COLLESALVETTI", indirizzo_sede="")],
+        "turni": [t("T1", G(1), "G027", "SANDRONI", "P039", "18.00", "06:00"),
+                  t("T2", G(2), "G020", "Landi", "P031", "17.00", "24.00"),
+                  t("T3", G(2), "G006", "Rotunno", "P031", "24.00", "07.00"),
+                  t("T4", G(0), "G027", "SANDRONI", "P039", "18.00", "06:00", cin="01/01/2026 18:00:00")],
+        "audit_log": [],
+    }
+
+
+class Q:
+    def __init__(s, db, nome): s.db, s.nome, s.f, s.op, s.val = db, nome, [], "select", None
+    def select(s, *_): return s
+    def order(s, *_, **__): return s
+    def limit(s, *_): return s
+    def range(s, i, f): s.r = (i, f); return s
+    def eq(s, c, v): s.f.append((c, v)); return s
+    def insert(s, v): s.op, s.val = "insert", v; return s
+    def update(s, v): s.op, s.val = "update", v; return s
+    def delete(s): s.op = "delete"; return s
+    def execute(s):
+        righe = s.db[s.nome]
+        trovate = [r for r in righe if all(r.get(c) == v for c, v in s.f)]
+        if s.op == "insert":
+            righe.append(dict(s.val)); trovate = [s.val]
+        elif s.op == "update":
+            for r in trovate: r.update(s.val)
+        elif s.op == "delete":
+            s.db[s.nome] = [r for r in righe if r not in trovate]
+        i, f = getattr(s, "r", (0, 10**9))
+        return type("R", (), {"data": [dict(r) for r in trovate[i:f + 1]]})()
+
+
+class DB:
+    def __init__(s): s.d = dati()
+    def table(s, n): return Q(s.d, n)
+
+
+def op(tipo, **k):
+    base = dict(id_turno=None, data=None, id_guardia=None, id_postazione=None, ora_inizio=None, ora_fine=None, motivo="m")
+    return a.Operazione(tipo=tipo, **{**base, **k})
+
+
+def righe(ops, d=None):
+    d = d or dati()
+    return a.controlla(ops, d["turni"], d["dipendenti"], d["postazioni"], OGGI)
+
+
+CAMBI = [op("modifica", id_turno="T1", id_guardia="G006"), op("modifica", id_turno="T2", ora_fine="07:00"), op("elimina", id_turno="T3")]
+
+
+def test_orari():
+    assert [a.normalizza_ora(x) for x in ("17.00", "19,00", "7", "24:00", "24:30", "25:00", "", None)] == \
+        ["17:00", "19:00", "07:00", "24:00", None, None, None, None]
+    da, al = a.intervallo(date(2026, 12, 24), "24.00", "07.00")
+    assert (da.day, da.hour, al.day, al.hour) == (25, 0, 25, 7)
+
+
+def test_cambi_come_da_messaggio():
+    r = righe(CAMBI)
+    assert all(not x["errori"] and not x["avvisi"] for x in r)
+    db = DB()
+    fatte, non = a.applica(db, r, "Tiziana")
+    assert len(fatte) == 3 and not non
+    t = {x["id_turno"]: x for x in db.d["turni"]}
+    assert t["T1"]["cognome_guardia"] == "Rotunno" and t["T1"]["ora_inizio_prevista"] == "18:00"
+    assert t["T2"]["ora_fine_prevista"] == "07:00" and "T3" not in t and len(t) == 3
+
+
+def test_blocchi_e_avvisi():
+    r = righe([op("modifica", id_turno="T4", id_guardia="G006"), op("elimina", id_turno="TX"),
+               op("crea", data=G(3), id_guardia="G999", id_postazione="P999", ora_inizio="boh", ora_fine="07:00"),
+               op("crea", data=G(2), id_guardia="G006", id_postazione="P039", ora_inizio="18:00", ora_fine="06:00")])
+    assert r[0]["errori"] == ["turno già timbrato"] and r[1]["errori"] == ["turno non trovato"]
+    assert r[2]["errori"] == ["operatore non trovato", "postazione non trovata", "orario non valido"]
+    assert not r[3]["errori"] and "già in turno a new eurodrilling" in r[3]["avvisi"][0]
+
+
+def test_turno_cambiato_nel_frattempo():
+    r, db = righe(CAMBI), DB()
+    db.d["turni"][0]["check_in_effettivo"] = "timbrato"
+    db.d["turni"][1]["id_guardia"] = "G027"
+    fatte, non = a.applica(db, r, "Tiziana")
+    assert len(fatte) == 1 and len(non) == 2 and db.d["turni"][0]["id_guardia"] == "G027"
+
+
+@pytest.fixture
+def server():
+    stato = {"stop": "end_turn", "codice": 200}
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(s, *_): pass
+        def do_POST(s):
+            stato["corpo"] = json.loads(s.rfile.read(int(s.headers["content-length"])))
+            stato["beta"] = s.headers.get("anthropic-beta")
+            testo = a.Proposta(riepilogo="Tre cambi.", operazioni=CAMBI, dubbi=[]).model_dump_json()
+            r = {"id": "m", "type": "message", "role": "assistant", "model": a.MODELLO, "stop_reason": stato["stop"], "stop_sequence": None,
+                 "content": [{"type": "text", "text": testo}], "usage": {"input_tokens": 1, "output_tokens": 1}}
+            if stato["codice"] != 200:
+                r = {"type": "error", "error": {"type": "invalid_request_error", "message": "Your credit balance is too low"}}
+            b = json.dumps(r).encode()
+            s.send_response(stato["codice"]); s.send_header("content-type", "application/json"); s.send_header("content-length", str(len(b))); s.end_headers(); s.wfile.write(b)
+
+    h = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=h.serve_forever, daemon=True).start()
+    stato["client"] = anthropic.Anthropic(api_key="x", base_url=f"http://127.0.0.1:{h.server_port}", max_retries=0)
+    yield stato
+    h.shutdown()
+
+
+def foto():
+    b = io.BytesIO(); Image.new("RGBA", (4000, 3000)).save(b, format="PNG"); return b.getvalue()
+
+
+def test_richiesta_a_claude(server):
+    d = dati()
+    contenuto = a.costruisci_messaggio(OGGI, d["dipendenti"], d["postazioni"], d["turni"], "", [foto()])
+    p = a.chiedi_a_claude("x", contenuto, server["client"])
+    corpo = server["corpo"]
+    assert len(p.operazioni) == 3 and corpo["fallbacks"] == "default" and "server-side-fallback-2026-07-01" in server["beta"]
+    assert corpo["output_config"]["effort"] == "medium" and corpo["output_config"]["format"]["type"] == "json_schema"
+    assert "segreta" not in json.dumps(corpo)
+    server["stop"] = "schema_enforcement_failed"
+    with pytest.raises(a.ErroreAssistente):
+        a.chiedi_a_claude("x", contenuto, server["client"])
+    server["codice"] = 400
+    with pytest.raises(a.ErroreAssistente, match="credito"):
+        a.chiedi_a_claude("x", contenuto, server["client"])
+
+
+def apri(monkeypatch, utente, chiavi=True):
+    import streamlit as st
+    import supabase
+    from streamlit.testing.v1 import AppTest
+    st.cache_resource.clear()
+    db = DB()
+    monkeypatch.setattr(supabase, "create_client", lambda *_: db)
+    at = AppTest.from_file(str(RADICE / "gestionale.py"), default_timeout=30)
+    at.secrets.update(SUPABASE_URL="u", SUPABASE_KEY="k", **({"ANTHROPIC_API_KEY": "x"} if chiavi else {}))
+    at.session_state.update(autenticato=True, ruolo="admin", utente_corrente={"id": utente, "nome": utente.title()}) \
+        if hasattr(at.session_state, "update") else None
+    for k, v in dict(autenticato=True, ruolo="admin", utente_corrente={"id": utente, "nome": utente.title()}).items():
+        at.session_state[k] = v
+    return at.run(), db
+
+
+def test_pagina_tiziana(monkeypatch):
+    monkeypatch.setattr(a, "chiedi_a_claude", lambda *_: a.Proposta(riepilogo="Tre cambi.", operazioni=CAMBI, dubbi=["Prova dubbio"]))
+    at, db = apri(monkeypatch, "tiziana")
+    assert not at.exception and at.subheader[0].value == "✨ Assistente Turni"
+    at.text_area[0].input("sabato Landi 17-07")
+    at.button(key="ass_leggi").click().run()
+    assert not at.exception and "Prova dubbio" in at.warning[0].value
+    assert len(db.d["turni"]) == 4, "niente salvato prima della conferma"
+    at.button(key="ass_conferma").click().run()
+    assert not at.exception and "Salvate 3" in at.success[0].value
+    assert len(db.d["turni"]) == 3 and len(db.d["audit_log"]) == 3
+
+
+def test_rino_non_vede_assistente(monkeypatch):
+    at, _ = apri(monkeypatch, "rino")
+    assert not at.exception and not any("Assistente" in o for o in at.sidebar.radio[0].options)
+
+
+def test_senza_chiave(monkeypatch):
+    at, _ = apri(monkeypatch, "tiziana", chiavi=False)
+    assert not at.exception and "ANTHROPIC_API_KEY" in at.info[0].value

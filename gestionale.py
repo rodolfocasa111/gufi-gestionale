@@ -13,6 +13,7 @@ import secrets
 from streamlit_js_eval import get_geolocation
 from PIL import Image, ImageOps
 from supabase import create_client
+import assistente
 
 st.set_page_config(page_title="I Gufi della Notte - Gestione Turni", layout="wide", initial_sidebar_state="expanded")
 
@@ -352,32 +353,17 @@ def rileva_gps():
     return testo, scaduta
 
 def calcola_ore(ora_inizio, ora_fine):
-    try:
-        if pd.isna(ora_inizio) or pd.isna(ora_fine):
-            return 0.0
-        str_i = str(ora_inizio).strip().split()[-1]
-        str_f = str(ora_fine).strip().split()[-1]
-        t_ini, t_fin = None, None
-        for fmt in ["%H:%M:%S", "%H:%M"]:
-            try:
-                t_ini = datetime.strptime(str_i, fmt)
-                break
-            except Exception:
-                pass
-        for fmt in ["%H:%M:%S", "%H:%M"]:
-            try:
-                t_fin = datetime.strptime(str_f, fmt)
-                break
-            except Exception:
-                pass
-        if t_ini and t_fin:
-            diff = (t_fin - t_ini).total_seconds() / 3600.0
-            if diff < 0:
-                diff += 24.0
-            return round(diff, 2)
+    """Ore tra due orari, anche scritti 17.00 o 24:00. Accetta anche le timbrature 'gg/mm/aaaa HH:MM:SS'."""
+    def in_ore(valore):
+        parti = str(valore).split()
+        m = re.fullmatch(r"(\d{1,2})[:.,](\d{2})(?:[:.,](\d{2}))?", parti[-1]) if parti else None
+        if not m or int(m[1]) > 24 or int(m[2]) > 59:
+            return None
+        return int(m[1]) % 24 + int(m[2]) / 60 + int(m[3] or 0) / 3600
+    ini, fin = in_ore(ora_inizio), in_ore(ora_fine)
+    if ini is None or fin is None:
         return 0.0
-    except Exception:
-        return 0.0
+    return round((fin - ini) % 24, 2)
 
 def timbrato(valore):
     return pd.notna(valore) and str(valore).strip() != '' and str(valore).strip() != 'None'
@@ -666,6 +652,121 @@ def render_settimana_dipendente(turni_dip, data_rif, etichetta):
                     "Uscita (Check-out)": cout if timbrato(cout) else "⏳ Non timbrato"
                 })
     st.dataframe(pd.DataFrame(righe_dett), use_container_width=True, hide_index=True)
+
+# --- ASSISTENTE TURNI (foto, testo e voce letti da Claude) ---
+VOCE_ASSISTENTE = "✨ Assistente Turni (Foto e Voce)"
+SEGNI_OPERAZIONE = {"crea": "🟢 Nuovo", "modifica": "🟠 Modifica", "elimina": "🔴 Elimina"}
+
+def turni_per_assistente():
+    """Turni dalla settimana scorsa in poi, con i valori come sono scritti nel database."""
+    da = data_italiana() - timedelta(days=7)
+    recenti = df_turni[df_turni["data_dt"].apply(lambda d: isinstance(d, date) and d >= da)]
+    return recenti.astype(object).where(recenti.notna(), None).to_dict("records")
+
+def mostra_turno(t):
+    if not t:
+        return "—"
+    return f"{t['cognome_guardia']} · {nome_postazione_da_id(t['id_postazione'])} · {t['data']} · {t['ora_inizio_prevista']}-{t['ora_fine_prevista']}"
+
+def pagina_assistente(adm):
+    st.subheader("✨ Assistente Turni")
+    chiave = str(st.secrets.get("ANTHROPIC_API_KEY", "")).strip()
+    chiave_voce = str(st.secrets.get("ELEVENLABS_API_KEY", "")).strip()
+    if not chiave:
+        st.info("L'assistente non è ancora attivo: manca ANTHROPIC_API_KEY nei Secrets di Streamlit.")
+        return
+    st.caption("Carica la foto del messaggio, oppure scrivi o detta cosa cambiare. Non viene salvato niente finché non premi Conferma.")
+
+    esito = st.session_state.pop("ass_esito", None)
+    if esito:
+        fatte, non_fatte = esito
+        if fatte:
+            st.success(f"✅ Salvate {len(fatte)} modifiche.")
+        for riga in non_fatte:
+            st.error(f"Non salvato. {riga}")
+
+    giro = st.session_state.setdefault("ass_giro", 0)
+    foto = st.file_uploader("Foto (massimo 5)", type=["jpg", "jpeg", "png", "webp"], accept_multiple_files=True, key=f"ass_foto_{giro}")
+    testo = st.text_area("Messaggio", placeholder="Esempio: sabato Landi fa 17-07 a San Vincenzo al posto di Rotunno", key=f"ass_testo_{giro}")
+    vocale = None
+    if chiave_voce:
+        registrato = st.audio_input("Registra un vocale", key=f"ass_voce_{giro}")
+        caricato = st.file_uploader("Oppure carica un vocale di WhatsApp", type=["ogg", "opus", "mp3", "m4a", "wav", "aac"], key=f"ass_audio_{giro}")
+        vocale = registrato or caricato
+    else:
+        st.caption("🎤 Per dettare: clicca nel riquadro Messaggio e premi i tasti Windows + H.")
+
+    if st.button("Leggi e prepara i turni", type="primary", key="ass_leggi"):
+        st.session_state.pop("ass_proposta", None)
+        if not foto and not testo.strip() and not vocale:
+            st.warning("Carica una foto, oppure scrivi o registra un messaggio.")
+        elif len(foto) > 5:
+            st.warning("Al massimo 5 foto per volta.")
+        else:
+            try:
+                with st.spinner("Sto leggendo..."):
+                    richiesta = testo
+                    if vocale:
+                        trascritto = assistente.trascrivi(vocale.getvalue(), vocale.name, chiave_voce)
+                        st.session_state["ass_trascritto"] = trascritto
+                        richiesta = f"{testo}\n\nVocale trascritto: {trascritto}"
+                    else:
+                        st.session_state.pop("ass_trascritto", None)
+                    contenuto = assistente.costruisci_messaggio(
+                        data_italiana(), df_dip.to_dict("records"), df_post.to_dict("records"),
+                        turni_per_assistente(), richiesta, [f.getvalue() for f in foto])
+                    st.session_state["ass_proposta"] = assistente.chiedi_a_claude(chiave, contenuto)
+                    st.session_state["ass_numero"] = st.session_state.get("ass_numero", 0) + 1
+            except assistente.ErroreAssistente as e:
+                st.error(str(e))
+
+    proposta = st.session_state.get("ass_proposta")
+    if proposta is None:
+        return
+    st.markdown("---")
+    if st.session_state.get("ass_trascritto"):
+        st.caption(f"🎤 Ho sentito: «{st.session_state['ass_trascritto']}»")
+    st.markdown(f"**{proposta.riepilogo}**")
+    for dubbio in proposta.dubbi:
+        st.warning(f"Da chiarire: {dubbio}")
+
+    righe = assistente.controlla(proposta.operazioni, turni_per_assistente(), df_dip.to_dict("records"), df_post.to_dict("records"), data_italiana())
+    if not righe:
+        st.info("Nessuna modifica da salvare. Se manca qualcosa, spiegalo nel messaggio qui sopra e riprova.")
+        return
+    tabella = pd.DataFrame([{
+        "Salva": not r["errori"] and not r["avvisi"],
+        "Cosa": SEGNI_OPERAZIONE[r["tipo"]],
+        "Prima": mostra_turno(r["prima"]),
+        "Dopo": mostra_turno(r["dopo"]),
+        "Attenzione": "; ".join([f"⛔ {e}" for e in r["errori"]] + [f"⚠️ {a}" for a in r["avvisi"]]),
+        "Perché": r["motivo"],
+    } for r in righe])
+    scelta = st.data_editor(tabella, use_container_width=True, hide_index=True, disabled=[c for c in tabella.columns if c != "Salva"],
+                            key=f"ass_tabella_{st.session_state['ass_numero']}")
+    st.caption("Le righe con ⚠️ non sono spuntate: spuntale solo se vanno bene lo stesso. Quelle con ⛔ non si possono salvare.")
+    scelte = [r for r, salva in zip(righe, scelta["Salva"]) if salva and not r["errori"]]
+    # Ricontrolla le sole righe spuntate: togliendone una può nascere una sovrapposizione
+    ricontrollo = [{**r, "avvisi": []} for r in scelte]
+    assistente.aggiungi_sovrapposizioni(ricontrollo, turni_per_assistente(), mappa_id_postazione)
+    for prima, dopo in zip(scelte, ricontrollo):
+        for avviso in dopo["avvisi"]:
+            if avviso not in prima["avvisi"]:
+                st.warning(f"Con questa scelta {dopo['dopo']['cognome_guardia']} risulta {avviso}")
+
+    c_ok, c_no = st.columns(2)
+    if c_ok.button(f"✅ Conferma e salva ({len(scelte)})", type="primary", disabled=not scelte, use_container_width=True, key="ass_conferma"):
+        fatte, non_fatte = assistente.applica(supabase, scelte, adm["nome"])
+        for azione, dettagli in fatte:
+            registra_log(adm["nome"], azione, dettagli)
+        st.session_state["ass_esito"] = (fatte, non_fatte)
+        st.session_state.pop("ass_proposta", None)
+        st.session_state["ass_giro"] = giro + 1
+        st.rerun()
+    if c_no.button("Annulla", use_container_width=True, key="ass_annulla"):
+        st.session_state.pop("ass_proposta", None)
+        st.session_state["ass_giro"] = giro + 1
+        st.rerun()
 
 # -------------------------------------------------------------------------------------------------
 # LOGIN
@@ -987,9 +1088,11 @@ if st.session_state["ruolo"] == "admin":
 
     st.markdown("---")
     st.sidebar.markdown("### 📌 Menu Navigazione")
+    # L'assistente è solo per Tiziana, che inserisce i turni
+    voci_assistente = [VOCE_ASSISTENTE] if adm["id"] == "tiziana" else []
     menu_admin = st.sidebar.radio(
         "Seleziona Sezione:",
-        [
+        voci_assistente + [
             "🏢 Vista Postazione (Controllo Settimanale)",
             "📡 Controllo in Tempo Reale",
             "👤 Posizioni Dipendente (Settimana)",
@@ -1005,8 +1108,11 @@ if st.session_state["ruolo"] == "admin":
         label_visibility="collapsed"
     )
 
+    if menu_admin == VOCE_ASSISTENTE:
+        pagina_assistente(adm)
+
     # 1. VISTA POSTAZIONE SETTIMANALE
-    if menu_admin == "🏢 Vista Postazione (Controllo Settimanale)":
+    elif menu_admin == "🏢 Vista Postazione (Controllo Settimanale)":
         st.subheader("🏢 Copertura Settimanale per Postazione")
 
         c_sel_p, c_sel_d = st.columns([2.5, 1.5])

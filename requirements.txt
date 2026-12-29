@@ -3,3 +3,5 @@ pandas
 supabase
 Pillow
 streamlit-js-eval
+anthropic>=2.25,<3
+requests
