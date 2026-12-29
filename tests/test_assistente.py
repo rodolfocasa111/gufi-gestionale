@@ -153,17 +153,17 @@ def foto():
 def test_richiesta_a_claude(server):
     d = dati()
     contenuto = a.costruisci_messaggio(OGGI, d["dipendenti"], d["postazioni"], d["turni"], "", [foto()])
-    p = a.chiedi_a_claude("x", contenuto, server["client"])
+    p = a.chiedi_a_claude("x", contenuto, client=server["client"])
     corpo = server["corpo"]
     assert len(p.operazioni) == 3 and corpo["fallbacks"] == "default" and "server-side-fallback-2026-07-01" in server["beta"]
     assert corpo["output_config"]["effort"] == "medium" and corpo["output_config"]["format"]["type"] == "json_schema"
     assert "segreta" not in json.dumps(corpo)
     server["stop"] = "schema_enforcement_failed"
     with pytest.raises(a.ErroreAssistente):
-        a.chiedi_a_claude("x", contenuto, server["client"])
+        a.chiedi_a_claude("x", contenuto, client=server["client"])
     server["codice"] = 400
     with pytest.raises(a.ErroreAssistente, match="credito"):
-        a.chiedi_a_claude("x", contenuto, server["client"])
+        a.chiedi_a_claude("x", contenuto, client=server["client"])
 
 
 def apri(monkeypatch, utente, chiavi=True):
@@ -182,33 +182,74 @@ def apri(monkeypatch, utente, chiavi=True):
     return at.run(), db
 
 
-def test_pagina_tiziana(monkeypatch):
-    monkeypatch.setattr(a, "chiedi_a_claude", lambda *_: a.Proposta(riepilogo="Tre cambi.", operazioni=CAMBI, dubbi=["Prova dubbio"]))
+def messaggi(at):
+    return " ".join(m.value for m in at.markdown)
+
+
+def test_chat_tiziana(monkeypatch):
+    storie = []
+
+    def finto(chiave, contenuto, storia):
+        storie.append(len(storia))
+        return a.Proposta(riepilogo="Tre cambi.", operazioni=CAMBI, dubbi=["Prova dubbio"])
+    monkeypatch.setattr(a, "chiedi_a_claude", finto)
     at, db = apri(monkeypatch, "tiziana")
-    assert not at.exception and at.subheader[0].value == "✨ Assistente Turni"
-    at.text_area[0].input("sabato Verdi 17-07")
-    at.button(key="ass_leggi").click().run()
-    assert not at.exception and "Prova dubbio" in at.warning[0].value
+    assert not at.exception
+    at.chat_input[0].set_value("sabato Verdi 17-07").run()
+    assert not at.exception and "Prova dubbio" in messaggi(at) and "sabato Verdi" in messaggi(at)
+    at.chat_input[0].set_value("anzi, confermo").run()
+    assert storie == [0, 2], "il secondo messaggio porta con sé il primo"
     assert len(db.d["turni"]) == 4, "niente salvato prima della conferma"
+    at.checkbox(key="ass_riga_2_2").uncheck().run()
     at.button(key="ass_conferma").click().run()
-    assert not at.exception and "Salvate 3" in at.success[0].value
-    assert len(db.d["turni"]) == 3 and len(db.d["audit_log"]) == 3
+    assert not at.exception and "Salvate 2" in messaggi(at)
+    assert len(db.d["turni"]) == 4 and len(db.d["audit_log"]) == 2
+    at.chat_input[0].set_value("altro cambio").run()
+    assert storie[-1] == 0, "dopo il salvataggio si riparte dai turni aggiornati"
+    at.button(key="ass_annulla").click().run()
+    assert not at.exception and "Non ho salvato niente" in messaggi(at)
+
+
+def test_chat_sessione_scaduta(monkeypatch):
+    at, db = apri(monkeypatch, "tiziana")
+    at.session_state["ultimo_accesso"] = 0
+    at.run()
+    assert not at.chat_input and "inattività" in at.warning[0].value
 
 
 def test_rino_non_vede_assistente(monkeypatch):
     at, _ = apri(monkeypatch, "rino")
-    assert not at.exception and not any("Assistente" in o for o in at.sidebar.radio[0].options)
+    assert not at.exception and not at.chat_input and "Assistente" not in messaggi(at)
 
 
 def test_senza_chiave(monkeypatch):
     at, _ = apri(monkeypatch, "tiziana", chiavi=False)
-    assert not at.exception and "ANTHROPIC_API_KEY" in at.info[0].value
+    assert not at.exception and not at.chat_input and any("ANTHROPIC_API_KEY" in i.value for i in at.info)
+
+
+def test_turni_da_controllare():
+    base = dict(cognome_guardia="Rossi", ora_inizio_prevista="18:00", ora_fine_prevista="06:00")
+    t = [dict(base, data=G(-6), id_guardia="G006", id_postazione="P031"), dict(base, data=G(-7), id_guardia="G006", id_postazione="P039"),
+         dict(base, data=G(0), id_guardia="", id_postazione="P039"), dict(base, data=G(-3), id_guardia="G006", id_postazione="P031")]
+    r = a.turni_da_controllare(t, dati()["postazioni"], OGGI)
+    assert [(x[0], x[1]) for x in r] == [(OGGI, "Magazzino Sud"), (OGGI + timedelta(days=1), "Cantiere Nord")]
+    assert "senza operatore" in r[0][2] and "Rossi 18:00-06:00" in r[1][2]
+
+
+def test_tutte_le_sezioni_si_aprono(monkeypatch):
+    at, _ = apri(monkeypatch, "rino")
+    for voce in list(at.sidebar.radio[0].options):
+        nome = voce.split(": ", 1)[1]
+        if nome in ("Controllo in tempo reale", "Archivio foto"):  # chiedono tabelle e file che il database finto non ha
+            continue
+        at.sidebar.radio[0].set_value(nome).run()
+        assert not at.exception and at.subheader, nome
 
 
 def test_pagina_notifiche(monkeypatch):
     import hashlib
     at, db = apri(monkeypatch, "rino")
-    at.sidebar.radio[0].set_value("🔔 Notifiche Responsabili").run()
+    at.sidebar.radio[0].set_value("Notifiche responsabili").run()
     assert not at.exception and "Tiziana" in " ".join(m.value for m in at.markdown)
     at.button(key="avvisi_codice").click().run()
     assert not at.exception
@@ -223,5 +264,5 @@ def test_pagina_notifiche(monkeypatch):
 def test_notifiche_non_installate(monkeypatch):
     at, db = apri(monkeypatch, "rino")
     del db.d["app_avvisi_impostazioni"]
-    at.sidebar.radio[0].set_value("🔔 Notifiche Responsabili").run()
+    at.sidebar.radio[0].set_value("Notifiche responsabili").run()
     assert not at.exception and "non sono ancora attive" in at.info[0].value
