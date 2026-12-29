@@ -28,7 +28,7 @@ st.markdown("""<style>
 [data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) { background: #1f4e6b; }
 [data-testid="stSidebar"] [role="radiogroup"] label:has(input:focus-visible) { outline: 2px solid #6fc3df; }
 [data-testid="stMainBlockContainer"] { padding-top: 3.5rem; }
-.st-key-chat_assistente { position: fixed; right: 28px; bottom: 24px; width: auto; z-index: 1000; }
+.st-key-chat_assistente { position: fixed; right: 28px; bottom: 64px; width: auto; z-index: 1000; }
 .st-key-chat_assistente button { box-shadow: 0 4px 16px rgba(12, 20, 27, .3); min-height: 48px; }
 [data-testid="stPopoverBody"]:has(.st-key-ass_messaggi) { width: min(460px, calc(100vw - 24px)); max-height: 85vh; }
 [data-testid="stTable"] td, [data-testid="stTable"] th { vertical-align: top; font-size: .84rem; line-height: 1.45; padding: 8px 10px; }
@@ -225,7 +225,13 @@ def leggi_tutto(tabella, ordine=None, pagina=1000):
         query = supabase.table(tabella).select("*")
         if ordine:
             query = query.order(ordine)
-        res = query.range(inizio, inizio + pagina - 1).execute()
+        query = query.range(inizio, inizio + pagina - 1)
+        try:
+            res = query.execute()
+        except Exception:
+            # Subito dopo un riavvio il database può rifiutare la prima lettura: si riprova una volta
+            time.sleep(1)
+            res = query.execute()
         blocco = res.data or []
         tutte.extend(blocco)
         if len(blocco) < pagina:
@@ -525,12 +531,63 @@ def coordinate(testo):
     m = re.fullmatch(r"\s*(-?\d{1,2}\.\d+)\s*,\s*(-?\d{1,3}\.\d+)\s*", str(testo or ""))
     return (float(m[1]), float(m[2])) if m else None
 
-def disegna_mappa(punti, vista, percorso=None, zone=None, chiave=None):
+# Le vecchie versioni registravano questa posizione finta per tutti
+GPS_FINTO = (41.229565, 14.508582)
+
+def coordinate_indirizzo(testo):
+    """Coordinate scritte al posto dell'indirizzo: "41.10244 14.22443" oppure 41°52'18.7"N 12°44'21.5"E."""
+    testo = str(testo or "").strip()
+    if m := re.fullmatch(r"(\d{2}\.\d{4,})[\s,]+(\d{1,2}\.\d{4,})", testo):
+        return float(m[1]), float(m[2])
+    if m := re.fullmatch(r"""(\d+)°\s*(\d+)['’′]\s*([\d.]+)["”″]\s*N[\s,]+(\d+)°\s*(\d+)['’′]\s*([\d.]+)["”″]\s*E""", testo):
+        g = [float(x) for x in m.groups()]
+        return g[0] + g[1] / 60 + g[2] / 3600, g[3] + g[4] / 60 + g[5] / 3600
+    return None
+
+def posizioni_postazioni(luoghi):
+    """Dove si trova ogni postazione: punto impostato, coordinate nell'indirizzo, oppure centro delle ultime entrate."""
+    trovate = {l["id_postazione"]: (l["lat"], l["lon"]) for l in luoghi}
+    for _, r in df_post.iterrows():
+        if (id_p := r["id_postazione"]) in trovate:
+            continue
+        punto = coordinate_indirizzo(r.get("indirizzo_sede"))
+        if not punto and not df_turni.empty:
+            suoi = df_turni[df_turni["id_postazione"] == id_p].sort_values("data_dt", key=lambda c: c.map(str))
+            entrate = [g for g in map(coordinate, suoi["gps_check_in"]) if g and g != GPS_FINTO][-20:]
+            if entrate:
+                punto = tuple(float(x) for x in pd.DataFrame(entrate).median())
+        if punto:
+            trovate[id_p] = punto
+    return trovate
+
+def punti_postazioni(luoghi):
+    """Le postazioni da mettere sulla mappa e quelle di cui non si conosce la posizione, come (nome, ha turni)."""
+    oggi = data_italiana()
+    prossimi = df_turni[df_turni["data_dt"].apply(lambda d: isinstance(d, date) and oggi <= d <= oggi + timedelta(days=7)).astype(bool)].sort_values(["data_dt", "ora_inizio_prevista"])
+    posizioni, punti, senza = posizioni_postazioni(luoghi), [], []
+    for id_p in df_post["id_postazione"]:
+        suoi, nome = prossimi[prossimi["id_postazione"] == id_p], nome_postazione_da_id(id_p)
+        if id_p not in posizioni:
+            senza.append((nome, not suoi.empty))
+            continue
+        righe = [f"{t['data_dt']:%d/%m} {t['ora_inizio_prevista']}-{t['ora_fine_prevista']} {t['cognome_guardia']}" for _, t in suoi.iterrows()]
+        testo = "\n".join(righe[:4] + ([f"e altri {len(righe) - 4} turni"] if len(righe) > 4 else [])) or "Nessun turno nei prossimi 7 giorni"
+        punti.append({"nome": nome, "id_postazione": id_p, "lat": posizioni[id_p][0], "lon": posizioni[id_p][1], "testo": testo, "con_turni": bool(righe),
+                      "colore": [31, 78, 107] if righe else [165, 178, 188]})
+    return punti, senza
+
+def disegna_mappa(punti, vista, percorso=None, zone=None, chiave=None, postazioni=()):
     """Mappa che si sposta e si ingrandisce; passando su un punto compaiono i dettagli. Restituisce il punto cliccato."""
     strati = []
     if zone:
         strati.append(pdk.Layer("ScatterplotLayer", zone, id="zone", pickable=True, get_position=["lon", "lat"], get_radius="raggio", get_fill_color=[31, 78, 107, 40],
                                 get_line_color=[31, 78, 107], stroked=True, line_width_min_pixels=1))
+    if postazioni:
+        strati.append(pdk.Layer("ScatterplotLayer", postazioni, id="postazioni", pickable=True, get_position=["lon", "lat"], get_fill_color="colore", get_radius=1,
+                                radius_min_pixels=7, radius_max_pixels=7, get_line_color=[255, 255, 255], stroked=True, line_width_min_pixels=2))
+        strati.append(pdk.Layer("TextLayer", [p for p in postazioni if p["con_turni"]], id="nomi_postazioni", pickable=True, get_position=["lon", "lat"], get_text="nome", get_size=12,
+                                get_color=[31, 78, 107], get_pixel_offset=[0, 18], font_weight=600, font_family=pdk.types.String("Arial, sans-serif"), background=True,
+                                get_background_color=[255, 255, 255, 220], background_padding=[4, 2], character_set=pdk.types.String("auto")))
     if percorso and len(percorso) > 1:
         strati.append(pdk.Layer("PathLayer", [{"path": percorso}], get_path="path", get_color=[31, 78, 107, 150], width_min_pixels=3))
     strati.append(pdk.Layer("ScatterplotLayer", punti, id="punti", get_position=["lon", "lat"], get_fill_color="colore", get_radius=1, radius_min_pixels=9 if not percorso else 5,
@@ -546,7 +603,7 @@ def disegna_mappa(punti, vista, percorso=None, zone=None, chiave=None):
 def turni_del_punto(scelto):
     """Sotto la mappa: i turni della postazione cliccata e quelli dell'operatore, da ieri ai prossimi 7 giorni."""
     oggi = data_italiana()
-    vicini = df_turni[df_turni["data_dt"].apply(lambda d: isinstance(d, date) and oggi - timedelta(days=1) <= d <= oggi + timedelta(days=7))]
+    vicini = df_turni[df_turni["data_dt"].apply(lambda d: isinstance(d, date) and oggi - timedelta(days=1) <= d <= oggi + timedelta(days=7)).astype(bool)]
     vicini = vicini.sort_values(["data_dt", "ora_inizio_prevista"]).assign(nome_cliente=lambda d: d["id_postazione"].map(nome_postazione_da_id))
     colonne = ["data", "ora_inizio_prevista", "ora_fine_prevista", "cognome_guardia", "nome_cliente", "check_in_effettivo", "check_out_effettivo"]
     with st.container(border=True):
@@ -607,36 +664,49 @@ def riquadro_in_servizio(imp):
     c1.metric("In servizio adesso", len(righe), border=True)
     c2.metric("Sulla mappa", len(punti), border=True)
     c3.metric("Da controllare", sum(r["Stato"][0] in "🔴🟠" for r in righe), border=True)
-    if not righe:
-        st.info("Nessun operatore ha un turno aperto.")
-        return
-    if punti:
-        nomi = ["Tutti"] + sorted({p["nome"] for p in punti})
+    luoghi = supabase.table("app_luoghi").select("*").execute().data
+    postazioni, senza = punti_postazioni(luoghi)
+    if punti or postazioni:
+        sx, dx = st.columns([2, 3], vertical_alignment="bottom")
+        solo = dx.toggle("Mostra anche le postazioni senza turni nei prossimi 7 giorni", value=True, key="mappa_tutte")
+        postazioni = [p for p in postazioni if p["con_turni"] or solo]
+        nomi = {"Tutti": None} | {p["nome"]: [p] for p in sorted(punti, key=lambda p: p["nome"])}
+        nomi |= {f"Postazione {p['nome']} ({p['id_postazione']})": [p] for p in sorted(postazioni, key=lambda p: p["nome"].lower())}
         if st.session_state.get("mappa_chi") not in nomi:
             st.session_state["mappa_chi"] = "Tutti"
-        chi = st.selectbox("Inquadra", nomi, key="mappa_chi", width=280)
+        chi = sx.selectbox("Inquadra", list(nomi), key="mappa_chi")
         # L'inquadratura resta ferma tra un aggiornamento e l'altro, così non perdi lo zoom
-        gruppo = (chi, tuple(sorted(p["nome"] for p in punti)))
+        gruppo = (chi, solo, tuple(sorted(p["nome"] for p in punti)))
         if st.session_state.get("mappa_gruppo") != gruppo:
             st.session_state["mappa_gruppo"] = gruppo
-            st.session_state["mappa_vista"] = inquadra([p for p in punti if chi in ("Tutti", p["nome"])])
-        luoghi = supabase.table("app_luoghi").select("*").execute().data
+            st.session_state["mappa_vista"] = inquadra(nomi[chi] or punti + postazioni)
         zone = [{"lat": l["lat"], "lon": l["lon"], "raggio": l["raggio_metri"] or imp["raggio_metri"],
                  "id_postazione": l["id_postazione"], "nome": nome_postazione_da_id(l["id_postazione"]), "testo": "Zona della postazione"} for l in luoghi]
-        cliccato = disegna_mappa(punti, st.session_state["mappa_vista"], zone=zone, chiave="mappa_servizio")
+        cliccato = disegna_mappa(punti, st.session_state["mappa_vista"], zone=zone, chiave="mappa_servizio", postazioni=postazioni)
         # Gli aggiornamenti automatici possono azzerare il clic: il riquadro resta aperto finché non se ne sceglie un altro o si chiude
         chi_e = cliccato and (cliccato["id_postazione"], cliccato.get("id_guardia"))
         if chi_e != st.session_state.get("mappa_clic"):
             st.session_state["mappa_clic"] = chi_e
             if cliccato:
                 st.session_state["mappa_scelto"] = cliccato
-        st.caption("Verde in zona, arancione lontano dalla postazione, rosso segnale assente o falsificato, grigio posizione registrata solo all'entrata. "
+        st.caption("**Postazioni** (punti piccoli): blu con turni nei prossimi 7 giorni, grigio chiaro senza turni. "
+                   "**Operatori in servizio** (punti grandi): verde in zona, arancione lontano, rosso segnale assente o falsificato, grigio posizione registrata solo all'entrata. "
                    f"Aggiornata alle {adesso:%H:%M:%S}, si aggiorna da sola ogni 30 secondi.")
         if st.session_state.get("mappa_scelto"):
             turni_del_punto(st.session_state["mappa_scelto"])
         else:
             st.info("Clicca un operatore o una postazione sulla mappa per vedere i turni collegati.")
-    st.dataframe(pd.DataFrame(righe), use_container_width=True, hide_index=True)
+    urgenti, altre = [n for n, turni in senza if turni], [n for n, turni in senza if not turni]
+    dove = "Aggiungi il punto in Impostazioni, Controllo posizione, Punti delle postazioni."
+    if urgenti:
+        st.warning(f"Con turni in programma ma senza posizione: {', '.join(urgenti)}. {dove}")
+    if altre:
+        with st.expander(f"Altre postazioni senza posizione ({len(altre)})"):
+            st.write(", ".join(sorted(altre, key=str.lower)) + ". " + dove)
+    if righe:
+        st.dataframe(pd.DataFrame(righe), use_container_width=True, hide_index=True)
+    else:
+        st.info("Nessun operatore ha un turno aperto.")
 
 def leggi_impostazioni_controllo():
     try:
@@ -646,7 +716,7 @@ def leggi_impostazioni_controllo():
         return None
 
 def pagina_mappa():
-    titolo("Mappa in tempo reale", "Dove si trovano gli operatori in servizio.")
+    titolo("Mappa in tempo reale", "Tutte le postazioni con i loro turni e gli operatori in servizio.")
     imp = leggi_impostazioni_controllo()
     if imp is None:
         return
@@ -919,7 +989,7 @@ def pagina_turni(adm):
         passati = c2.toggle("Mostra anche i turni passati", key="elimina_passati")
         elenco = df_turni[df_turni["id_postazione"] == postazioni.get(scelta_e)]
         if not passati:
-            elenco = elenco[elenco["data_dt"].apply(lambda d: isinstance(d, date) and d >= data_italiana())]
+            elenco = elenco[elenco["data_dt"].apply(lambda d: isinstance(d, date) and d >= data_italiana()).astype(bool)]
         elenco = elenco.sort_values("data_dt", ascending=not passati, na_position="last")
         if elenco.empty:
             st.info("Nessun turno da mostrare per questa postazione.")
@@ -945,7 +1015,7 @@ TIPI_AUDIO = ["ogg", "opus", "mp3", "m4a", "wav", "aac"]
 def turni_per_assistente():
     """Turni dalla settimana scorsa in poi, con i valori come sono scritti nel database."""
     da = data_italiana() - timedelta(days=7)
-    recenti = df_turni[df_turni["data_dt"].apply(lambda d: isinstance(d, date) and d >= da)]
+    recenti = df_turni[df_turni["data_dt"].apply(lambda d: isinstance(d, date) and d >= da).astype(bool)]
     return recenti.astype(object).where(recenti.notna(), None).to_dict("records")
 
 def mostra_turno(t):
