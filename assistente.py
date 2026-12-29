@@ -244,13 +244,15 @@ def aggiungi_sovrapposizioni(righe, turni, luoghi):
     cambiati = {r["id_turno"] for r in righe if r["tipo"] != "crea" and not r["errori"]}
     impegni = [(None, t) for t in turni if t["id_turno"] not in cambiati]
     impegni += [(r, r["dopo"]) for r in righe if r["dopo"] and not r["errori"]]
+    posto = {id(r): n for n, r in enumerate(righe)}
     for r in righe:
         if not r["dopo"] or r["errori"]:
             continue
         mio = intervallo(leggi_data(r["dopo"]["data"]), r["dopo"]["ora_inizio_prevista"], r["dopo"]["ora_fine_prevista"])
         for altra, t in impegni:
             giorno = leggi_data(t["data"])
-            if altra is r or giorno is None or str(t["id_guardia"]).strip() != r["dopo"]["id_guardia"]:
+            # Se si scontrano due righe della proposta, l'avviso va solo sulla seconda
+            if altra is r or (altra and posto[id(altra)] > posto[id(r)]) or giorno is None or str(t["id_guardia"]).strip() != r["dopo"]["id_guardia"]:
                 continue
             suo = intervallo(giorno, t["ora_inizio_prevista"], t["ora_fine_prevista"])
             if suo and mio[0] < suo[1] and suo[0] < mio[1]:

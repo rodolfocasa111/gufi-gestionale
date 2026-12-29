@@ -26,14 +26,18 @@ def dati():
                     gps_check_in=None, gps_check_out=None, created_at="2026-01-01")
     return {
         "dipendenti": [dict(id_guardia=i, cognome=c, nome=n, email="", password="segreta") for i, c, n in
-                       (("G006", "Rotunno", "Giovanni"), ("G020", "Landi", "Massimo"), ("G027", "SANDRONI", "MARCO"))],
-        "postazioni": [dict(id_postazione="P031", nome_cliente="new eurodrilling", indirizzo_sede="San Vincenzo"),
-                       dict(id_postazione="P039", nome_cliente="COLLESALVETTI", indirizzo_sede="")],
-        "turni": [t("T1", G(1), "G027", "SANDRONI", "P039", "18.00", "06:00"),
-                  t("T2", G(2), "G020", "Landi", "P031", "17.00", "24.00"),
-                  t("T3", G(2), "G006", "Rotunno", "P031", "24.00", "07.00"),
-                  t("T4", G(0), "G027", "SANDRONI", "P039", "18.00", "06:00", cin="01/01/2026 18:00:00")],
+                       (("G006", "Rossi", "Mario"), ("G020", "Verdi", "Luca"), ("G027", "BIANCHI", "PAOLO"))],
+        "postazioni": [dict(id_postazione="P031", nome_cliente="Cantiere Nord", indirizzo_sede="Via Uno"),
+                       dict(id_postazione="P039", nome_cliente="Magazzino Sud", indirizzo_sede="")],
+        "turni": [t("T1", G(1), "G027", "BIANCHI", "P039", "18.00", "06:00"),
+                  t("T2", G(2), "G020", "Verdi", "P031", "17.00", "24.00"),
+                  t("T3", G(2), "G006", "Rossi", "P031", "24.00", "07.00"),
+                  t("T4", G(0), "G027", "BIANCHI", "P039", "18.00", "06:00", cin="01/01/2026 18:00:00")],
         "audit_log": [],
+        "app_avvisi_impostazioni": [dict(id=1, minuti_primo=15, minuti_secondo=30, minuti_anticipo=60)],
+        "app_avvisi_codici": [],
+        "app_avvisi_iscritti": [dict(id=1, responsabile="Tiziana", tutto=False, creato="2026-12-29T10:00:00+00:00")],
+        "app_avvisi": [dict(id=1, quando="2026-12-29T10:00:00.123+00:00", titolo="Entrata mancante", testo="IMI")],
     }
 
 
@@ -92,7 +96,7 @@ def test_cambi_come_da_messaggio():
     fatte, non = a.applica(db, r, "Tiziana")
     assert len(fatte) == 3 and not non
     t = {x["id_turno"]: x for x in db.d["turni"]}
-    assert t["T1"]["cognome_guardia"] == "Rotunno" and t["T1"]["ora_inizio_prevista"] == "18:00"
+    assert t["T1"]["cognome_guardia"] == "Rossi" and t["T1"]["ora_inizio_prevista"] == "18:00"
     assert t["T2"]["ora_fine_prevista"] == "07:00" and "T3" not in t and len(t) == 3
 
 
@@ -102,7 +106,12 @@ def test_blocchi_e_avvisi():
                op("crea", data=G(2), id_guardia="G006", id_postazione="P039", ora_inizio="18:00", ora_fine="06:00")])
     assert r[0]["errori"] == ["turno già timbrato"] and r[1]["errori"] == ["turno non trovato"]
     assert r[2]["errori"] == ["operatore non trovato", "postazione non trovata", "orario non valido"]
-    assert not r[3]["errori"] and "già in turno a new eurodrilling" in r[3]["avvisi"][0]
+    assert not r[3]["errori"] and "già in turno a Cantiere Nord" in r[3]["avvisi"][0]
+
+
+def test_scontro_tra_due_righe():
+    r = righe(CAMBI + [op("crea", data=G(2), id_guardia="G020", id_postazione="P039", ora_inizio="22:00", ora_fine="06:00")])
+    assert [len(x["avvisi"]) for x in r] == [0, 0, 0, 1]
 
 
 def test_turno_cambiato_nel_frattempo():
@@ -177,7 +186,7 @@ def test_pagina_tiziana(monkeypatch):
     monkeypatch.setattr(a, "chiedi_a_claude", lambda *_: a.Proposta(riepilogo="Tre cambi.", operazioni=CAMBI, dubbi=["Prova dubbio"]))
     at, db = apri(monkeypatch, "tiziana")
     assert not at.exception and at.subheader[0].value == "✨ Assistente Turni"
-    at.text_area[0].input("sabato Landi 17-07")
+    at.text_area[0].input("sabato Verdi 17-07")
     at.button(key="ass_leggi").click().run()
     assert not at.exception and "Prova dubbio" in at.warning[0].value
     assert len(db.d["turni"]) == 4, "niente salvato prima della conferma"
@@ -194,3 +203,25 @@ def test_rino_non_vede_assistente(monkeypatch):
 def test_senza_chiave(monkeypatch):
     at, _ = apri(monkeypatch, "tiziana", chiavi=False)
     assert not at.exception and "ANTHROPIC_API_KEY" in at.info[0].value
+
+
+def test_pagina_notifiche(monkeypatch):
+    import hashlib
+    at, db = apri(monkeypatch, "rino")
+    at.sidebar.radio[0].set_value("🔔 Notifiche Responsabili").run()
+    assert not at.exception and "Tiziana" in " ".join(m.value for m in at.markdown)
+    at.button(key="avvisi_codice").click().run()
+    assert not at.exception
+    codice = at.code[0].value.split("#codice=")[1]
+    riga = db.d["app_avvisi_codici"][0]
+    assert riga["responsabile"] == "Rino" and riga["codice_hash"] == hashlib.sha256(codice.encode()).hexdigest()
+    assert all(codice not in str(r) for r in db.d["audit_log"])
+    at.button(key="avvisi_via_1").click().run()
+    assert not at.exception and db.d["app_avvisi_iscritti"] == []
+
+
+def test_notifiche_non_installate(monkeypatch):
+    at, db = apri(monkeypatch, "rino")
+    del db.d["app_avvisi_impostazioni"]
+    at.sidebar.radio[0].set_value("🔔 Notifiche Responsabili").run()
+    assert not at.exception and "non sono ancora attive" in at.info[0].value

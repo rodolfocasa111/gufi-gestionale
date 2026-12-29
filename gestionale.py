@@ -687,7 +687,7 @@ def pagina_assistente(adm):
 
     giro = st.session_state.setdefault("ass_giro", 0)
     foto = st.file_uploader("Foto (massimo 5)", type=["jpg", "jpeg", "png", "webp"], accept_multiple_files=True, key=f"ass_foto_{giro}")
-    testo = st.text_area("Messaggio", placeholder="Esempio: sabato Landi fa 17-07 a San Vincenzo al posto di Rotunno", key=f"ass_testo_{giro}")
+    testo = st.text_area("Messaggio", placeholder="Esempio: sabato Rossi fa 17-07 al Cantiere Nord al posto di Bianchi", key=f"ass_testo_{giro}")
     vocale = None
     if chiave_voce:
         registrato = st.audio_input("Registra un vocale", key=f"ass_voce_{giro}")
@@ -767,6 +767,72 @@ def pagina_assistente(adm):
         st.session_state.pop("ass_proposta", None)
         st.session_state["ass_giro"] = giro + 1
         st.rerun()
+
+# --- NOTIFICHE AI RESPONSABILI ---
+VOCE_NOTIFICHE = "🔔 Notifiche Responsabili"
+PAGINA_AVVISI = "https://gufi-della-notte.netlify.app/avvisi.html"
+LETTERE_CODICE = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+def pagina_notifiche(adm):
+    st.subheader("🔔 Notifiche Responsabili")
+    try:
+        imp = supabase.table("app_avvisi_impostazioni").select("minuti_primo,minuti_secondo,minuti_anticipo").eq("id", 1).execute().data[0]
+        telefoni = supabase.table("app_avvisi_iscritti").select("id,responsabile,tutto,creato").order("creato").execute().data
+    except Exception:
+        st.info("Le notifiche non sono ancora attive sul server.")
+        return
+
+    st.markdown("#### Collega un telefono")
+    st.caption("Il codice vale 30 minuti, una volta sola, per il telefono di chi ha fatto l'accesso qui.")
+    if st.button("Crea il codice per il mio telefono", type="primary", key="avvisi_codice"):
+        codice = "".join(secrets.choice(LETTERE_CODICE) for _ in range(8))
+        supabase.table("app_avvisi_codici").insert({
+            "codice_hash": hashlib.sha256(codice.encode()).hexdigest(),
+            "responsabile": adm["id"].title(),
+            "scade": (ora_italiana() + timedelta(minutes=30)).isoformat()
+        }).execute()
+        registra_log(adm["nome"], "CODICE_NOTIFICHE", "Creato un codice per collegare un telefono alle notifiche")
+        st.session_state["avvisi_codice_nuovo"] = (codice, time.time() + 1800)
+    codice, scade = st.session_state.get("avvisi_codice_nuovo", ("", 0))
+    if time.time() < scade:
+        st.success(f"Codice: **{codice}**")
+        st.markdown("Sul telefono apri questo link, senza mandarlo ad altri:")
+        st.code(f"{PAGINA_AVVISI}#codice={codice}", language=None)
+
+    st.markdown("#### Telefoni collegati")
+    if not telefoni:
+        st.info("Nessun telefono collegato: per ora gli avvisi non partono.")
+    for t in telefoni:
+        c1, c2 = st.columns([4, 1])
+        creato = pd.to_datetime(t["creato"], utc=True).tz_convert(FUSO_ITALIA)
+        c1.write(f"📱 **{t['responsabile']}**, collegato il {creato:%d/%m/%Y alle %H:%M} — {'tutto subito' if t['tutto'] else 'urgenze e riepilogo'}")
+        if c2.button("Scollega", key=f"avvisi_via_{t['id']}"):
+            supabase.table("app_avvisi_iscritti").delete().eq("id", t["id"]).execute()
+            registra_log(adm["nome"], "SCOLLEGA_NOTIFICHE", f"Scollegato il telefono di {t['responsabile']}")
+            st.rerun()
+
+    st.markdown("#### Quando avvisare")
+    with st.form("form_avvisi"):
+        c1, c2, c3 = st.columns(3)
+        primo = c1.number_input("Entrata mancante, primo avviso (minuti)", 1, 240, imp["minuti_primo"])
+        secondo = c2.number_input("Secondo avviso (minuti)", 2, 480, imp["minuti_secondo"])
+        anticipo = c3.number_input("Uscita anticipata di almeno (minuti)", 5, 480, imp["minuti_anticipo"])
+        if st.form_submit_button("Salva"):
+            if secondo <= primo:
+                st.error("Il secondo avviso deve arrivare dopo il primo.")
+            else:
+                supabase.table("app_avvisi_impostazioni").update({"minuti_primo": primo, "minuti_secondo": secondo, "minuti_anticipo": anticipo}).eq("id", 1).execute()
+                registra_log(adm["nome"], "IMPOSTAZIONI_NOTIFICHE", f"primo {primo} min, secondo {secondo} min, uscita anticipata {anticipo} min")
+                st.success("Salvato.")
+
+    st.markdown("#### Ultimi avvisi")
+    ultimi = supabase.table("app_avvisi").select("quando,titolo,testo").order("id", desc=True).limit(50).execute().data
+    if ultimi:
+        df = pd.DataFrame(ultimi)
+        df["quando"] = pd.to_datetime(df["quando"], utc=True, format="ISO8601").dt.tz_convert(FUSO_ITALIA).dt.strftime("%d/%m/%Y %H:%M")
+        st.dataframe(df.rename(columns={"quando": "Quando", "titolo": "Avviso", "testo": "Dettagli"}), use_container_width=True, hide_index=True)
+    else:
+        st.caption("Ancora nessun avviso.")
 
 # -------------------------------------------------------------------------------------------------
 # LOGIN
@@ -1095,6 +1161,7 @@ if st.session_state["ruolo"] == "admin":
         voci_assistente + [
             "🏢 Vista Postazione (Controllo Settimanale)",
             "📡 Controllo in Tempo Reale",
+            VOCE_NOTIFICHE,
             "👤 Posizioni Dipendente (Settimana)",
             "📅 Gestione Turni per Postazione",
             "📊 File Recap & Controllo Postazioni",
@@ -1110,6 +1177,9 @@ if st.session_state["ruolo"] == "admin":
 
     if menu_admin == VOCE_ASSISTENTE:
         pagina_assistente(adm)
+
+    elif menu_admin == VOCE_NOTIFICHE:
+        pagina_notifiche(adm)
 
     # 1. VISTA POSTAZIONE SETTIMANALE
     elif menu_admin == "🏢 Vista Postazione (Controllo Settimanale)":
