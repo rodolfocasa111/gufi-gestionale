@@ -301,6 +301,43 @@ def test_mappa(monkeypatch):
     assert not at.exception and "Tutti i turni di" not in messaggi(at)
 
 
+def test_postazione_senza_turni(monkeypatch):
+    """La prima postazione dell'elenco può non avere nessun turno: la pagina e la chat devono aprirsi lo stesso."""
+    monkeypatch.setattr(sys.modules[__name__], "dati", lambda base=dati: (lambda d: d["postazioni"].append(
+        dict(id_postazione="P099", nome_cliente="AAA vuota", indirizzo_sede="")) or d)(base()))
+    at, db = apri(monkeypatch, "tiziana")
+    assert not at.exception and "Nessun turno da mostrare" in messaggi(at) + " ".join(i.value for i in at.info)
+    assert at.chat_input
+    assert at.selectbox(key="elimina_post").value == "AAA vuota (P099)"
+
+
+def test_mappa_postazioni(monkeypatch):
+    """Le postazioni si vedono anche senza nessuno in servizio, con la posizione presa da dove è disponibile."""
+    at, db = apri(monkeypatch, "rino")
+    P = db.d["postazioni"]
+    P[0]["indirizzo_sede"] = "41°52'18.7\"N 12°44'21.5\"E"
+    P.append(dict(id_postazione="P050", nome_cliente="Ferma", indirizzo_sede="41.1024450 14.2244350"))
+    P.append(dict(id_postazione="P051", nome_cliente="Sconosciuta", indirizzo_sede="41.5218.7 12.4421.5"))
+    base = db.d["turni"][0]
+    db.d["turni"][3]["check_in_effettivo"] = None
+    for n, g in enumerate(["41.229565, 14.508582", "43.0200, 10.5220", "43.0202, 10.5222", "43.0204, 10.5224", "Non rilevata"]):
+        db.d["turni"].append(dict(base, id_turno=f"V{n}", data=G(-9 - n), gps_check_in=g))
+    db.d["turni"].append(dict(base, id_turno="V9", id_postazione="P051", gps_check_in="41.229565, 14.508582"))
+    at.sidebar.radio[0].set_value("Mappa in tempo reale").run()
+    assert not at.exception
+    opzioni = at.selectbox(key="mappa_chi").options
+    assert opzioni == ["Tutti", "Postazione Cantiere Nord (P031)", "Postazione Ferma (P050)", "Postazione Magazzino Sud (P039)"]
+    assert "senza posizione: Sconosciuta." in " ".join(w.value for w in at.warning)
+    vista = {}
+    for nome, sigla in (("Cantiere Nord (P031)", "c"), ("Magazzino Sud (P039)", "m")):
+        at.selectbox(key="mappa_chi").set_value(f"Postazione {nome}").run()
+        v = at.session_state["mappa_vista"]
+        vista[sigla] = (round(v.latitude, 4), round(v.longitude, 4))
+    assert vista == {"c": (41.8719, 12.7393), "m": (43.0202, 10.5222)}
+    at.toggle(key="mappa_tutte").set_value(False).run()
+    assert not at.exception and not any("Ferma" in o for o in at.selectbox(key="mappa_chi").options)
+
+
 def test_pagina_notifiche(monkeypatch):
     import hashlib
     at, db = apri(monkeypatch, "rino")
