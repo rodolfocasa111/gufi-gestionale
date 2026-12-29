@@ -220,9 +220,13 @@ def test_chat_sessione_scaduta(monkeypatch):
     assert not at.chat_input and "inattività" in at.warning[0].value
 
 
-def test_rino_non_vede_assistente(monkeypatch):
-    at, _ = apri(monkeypatch, "rino")
-    assert not at.exception and not at.chat_input and "Assistente" not in messaggi(at)
+def test_chat_anche_per_rino(monkeypatch):
+    monkeypatch.setattr(a, "chiedi_a_claude", lambda *_: a.Proposta(riepilogo="Tre cambi.", operazioni=CAMBI, dubbi=[]))
+    at, db = apri(monkeypatch, "rino")
+    at.chat_input[0].set_value("cambi").run()
+    at.button(key="ass_conferma").click().run()
+    assert not at.exception and "Salvate 3" in messaggi(at)
+    assert {r["autore"] for r in db.d["audit_log"]} == {"Rino"}
 
 
 def test_senza_chiave(monkeypatch):
@@ -288,6 +292,13 @@ def test_mappa(monkeypatch):
     assert not at.exception and [m.value for m in at.metric[:3]] == ["3", "2", "1"]
     stati = dict(zip(at.dataframe[0].value["Operatore"], at.dataframe[0].value["Stato"]))
     assert "all'entrata" in stati["BIANCHI"] and "Nessuna posizione" in stati["Rossi"] and "Lontano" in stati["Verdi"]
+    at.session_state["mappa_scelto"] = {"id_postazione": "P031", "id_guardia": "G020", "nome": "Verdi"}
+    at.run()
+    assert not at.exception and "Cantiere Nord" in messaggi(at)
+    assert list(at.dataframe[0].value["Operatore"]) == ["Verdi", "Rossi"], "i due turni della postazione"
+    assert set(at.dataframe[1].value["Postazione"]) == {"Cantiere Nord", "Magazzino Sud"}
+    at.button(key="mappa_chiudi").click().run()
+    assert not at.exception and "Tutti i turni di" not in messaggi(at)
 
 
 def test_pagina_notifiche(monkeypatch):

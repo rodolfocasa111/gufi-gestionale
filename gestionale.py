@@ -526,20 +526,46 @@ def coordinate(testo):
     return (float(m[1]), float(m[2])) if m else None
 
 def disegna_mappa(punti, vista, percorso=None, zone=None, chiave=None):
-    """Mappa che si sposta e si ingrandisce; passando su un punto compaiono i dettagli."""
+    """Mappa che si sposta e si ingrandisce; passando su un punto compaiono i dettagli. Restituisce il punto cliccato."""
     strati = []
     if zone:
-        strati.append(pdk.Layer("ScatterplotLayer", zone, get_position=["lon", "lat"], get_radius="raggio", get_fill_color=[31, 78, 107, 40],
+        strati.append(pdk.Layer("ScatterplotLayer", zone, id="zone", pickable=True, get_position=["lon", "lat"], get_radius="raggio", get_fill_color=[31, 78, 107, 40],
                                 get_line_color=[31, 78, 107], stroked=True, line_width_min_pixels=1))
     if percorso and len(percorso) > 1:
         strati.append(pdk.Layer("PathLayer", [{"path": percorso}], get_path="path", get_color=[31, 78, 107, 150], width_min_pixels=3))
-    strati.append(pdk.Layer("ScatterplotLayer", punti, get_position=["lon", "lat"], get_fill_color="colore", get_radius=1, radius_min_pixels=9 if not percorso else 5,
+    strati.append(pdk.Layer("ScatterplotLayer", punti, id="punti", get_position=["lon", "lat"], get_fill_color="colore", get_radius=1, radius_min_pixels=9 if not percorso else 5,
                             radius_max_pixels=9, get_line_color=[255, 255, 255], stroked=True, line_width_min_pixels=2, pickable=True))
     if not percorso:
-        strati.append(pdk.Layer("TextLayer", punti, get_position=["lon", "lat"], get_text="nome", get_size=14, get_color=[23, 35, 45], get_pixel_offset=[0, -22],
+        strati.append(pdk.Layer("TextLayer", punti, id="nomi", pickable=True, get_position=["lon", "lat"], get_text="nome", get_size=14, get_color=[23, 35, 45], get_pixel_offset=[0, -22],
                                 font_weight=600, font_family=pdk.types.String("Arial, sans-serif"), background=True, get_background_color=[255, 255, 255, 220], background_padding=[5, 3], character_set=pdk.types.String("auto")))
-    st.pydeck_chart(pdk.Deck(layers=strati, initial_view_state=vista, map_style="light",
-                             tooltip={"text": "{nome}\n{testo}"}), height=520, key=chiave)
+    evento = st.pydeck_chart(pdk.Deck(layers=strati, initial_view_state=vista, map_style="light", tooltip={"text": "{nome}\n{testo}"}),
+                             height=520, key=chiave, on_select="rerun", selection_mode="single-object")
+    scelti = [o for oggetti in evento.selection.get("objects", {}).values() for o in oggetti]
+    return scelti[0] if scelti else None
+
+def turni_del_punto(scelto):
+    """Sotto la mappa: i turni della postazione cliccata e quelli dell'operatore, da ieri ai prossimi 7 giorni."""
+    oggi = data_italiana()
+    vicini = df_turni[df_turni["data_dt"].apply(lambda d: isinstance(d, date) and oggi - timedelta(days=1) <= d <= oggi + timedelta(days=7))]
+    vicini = vicini.sort_values(["data_dt", "ora_inizio_prevista"]).assign(nome_cliente=lambda d: d["id_postazione"].map(nome_postazione_da_id))
+    colonne = ["data", "ora_inizio_prevista", "ora_fine_prevista", "cognome_guardia", "nome_cliente", "check_in_effettivo", "check_out_effettivo"]
+    with st.container(border=True):
+        c1, c2 = st.columns([5, 1], vertical_alignment="center")
+        c1.markdown(f"#### {nome_postazione_da_id(scelto['id_postazione'])}")
+        if c2.button("Chiudi", key="mappa_chiudi", use_container_width=True):
+            st.session_state["mappa_scelto"] = None
+            st.rerun(scope="fragment")
+        st.caption("Da ieri ai prossimi 7 giorni.")
+        st.markdown("**Turni di questa postazione**")
+        della_postazione = vicini[vicini["id_postazione"] == scelto["id_postazione"]]
+        if della_postazione.empty:
+            st.info("Nessun turno in questi giorni.")
+        else:
+            tabella(della_postazione, [c for c in colonne if c != "nome_cliente"])
+        if scelto.get("id_guardia"):
+            st.markdown(f"**Tutti i turni di {scelto['nome']}**")
+            suoi = vicini[vicini["id_guardia"].astype(str).str.strip() == scelto["id_guardia"]]
+            tabella(suoi, [c for c in colonne if c != "cognome_guardia"])
 
 def inquadra(punti):
     vista = pdk.data_utils.compute_view(pd.DataFrame(punti)[["lon", "lat"]])
@@ -572,7 +598,7 @@ def riquadro_in_servizio(imp):
             visto = f"{t['entrata']:%H:%M}" if punto else "-"
         luogo = nome_postazione_da_id(t["id_postazione"])
         if punto:
-            punti.append({"nome": t["cognome_guardia"], "lat": punto[0], "lon": punto[1], "colore": COLORI_STATO[stato[0]],
+            punti.append({"nome": t["cognome_guardia"], "id_guardia": str(t["id_guardia"]).strip(), "id_postazione": str(t["id_postazione"]).strip(), "lat": punto[0], "lon": punto[1], "colore": COLORI_STATO[stato[0]],
                           "testo": f"{luogo}\n{stato[2:]}\nPosizione delle {visto}"})
         righe.append({"Operatore": t["cognome_guardia"], "Postazione": luogo, "Entrata": f"{t['entrata']:%H:%M}",
                       "Stato": stato, "Posizione delle": visto, "Distanza (m)": dist})
@@ -595,10 +621,21 @@ def riquadro_in_servizio(imp):
             st.session_state["mappa_gruppo"] = gruppo
             st.session_state["mappa_vista"] = inquadra([p for p in punti if chi in ("Tutti", p["nome"])])
         luoghi = supabase.table("app_luoghi").select("*").execute().data
-        zone = [{"lat": l["lat"], "lon": l["lon"], "raggio": l["raggio_metri"] or imp["raggio_metri"]} for l in luoghi]
-        disegna_mappa(punti, st.session_state["mappa_vista"], zone=zone, chiave="mappa_servizio")
+        zone = [{"lat": l["lat"], "lon": l["lon"], "raggio": l["raggio_metri"] or imp["raggio_metri"],
+                 "id_postazione": l["id_postazione"], "nome": nome_postazione_da_id(l["id_postazione"]), "testo": "Zona della postazione"} for l in luoghi]
+        cliccato = disegna_mappa(punti, st.session_state["mappa_vista"], zone=zone, chiave="mappa_servizio")
+        # Gli aggiornamenti automatici possono azzerare il clic: il riquadro resta aperto finché non se ne sceglie un altro o si chiude
+        chi_e = cliccato and (cliccato["id_postazione"], cliccato.get("id_guardia"))
+        if chi_e != st.session_state.get("mappa_clic"):
+            st.session_state["mappa_clic"] = chi_e
+            if cliccato:
+                st.session_state["mappa_scelto"] = cliccato
         st.caption("Verde in zona, arancione lontano dalla postazione, rosso segnale assente o falsificato, grigio posizione registrata solo all'entrata. "
                    f"Aggiornata alle {adesso:%H:%M:%S}, si aggiorna da sola ogni 30 secondi.")
+        if st.session_state.get("mappa_scelto"):
+            turni_del_punto(st.session_state["mappa_scelto"])
+        else:
+            st.info("Clicca un operatore o una postazione sulla mappa per vedere i turni collegati.")
     st.dataframe(pd.DataFrame(righe), use_container_width=True, hide_index=True)
 
 def leggi_impostazioni_controllo():
@@ -1418,9 +1455,7 @@ if st.session_state["ruolo"] == "operatore":
 # -------------------------------------------------------------------------------------------------
 if st.session_state["ruolo"] == "admin":
     adm = st.session_state["utente_corrente"]
-    # L'assistente è solo per Tiziana, che inserisce i turni
-    if adm["id"] == "tiziana":
-        chat_assistente(adm)
+    chat_assistente(adm)
     st.logo("app/icone/logo.png", size="large")
     menu_admin = st.sidebar.radio("Sezione", list(SEZIONI), format_func=con_icona(SEZIONI), label_visibility="collapsed")
     st.sidebar.divider()
