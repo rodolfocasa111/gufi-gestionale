@@ -34,6 +34,8 @@ def dati():
                   t("T3", G(2), "G006", "Rossi", "P031", "24.00", "07.00"),
                   t("T4", G(0), "G027", "BIANCHI", "P039", "18.00", "06:00", cin="01/01/2026 18:00:00")],
         "audit_log": [],
+        "app_impostazioni": [dict(id=1, attivo=False, minuti_controllo=120, minuti_risposta=15, raggio_metri=300, giorni_conservazione=30)],
+        "app_posizioni": [], "app_controlli": [], "app_luoghi": [],
         "app_avvisi_impostazioni": [dict(id=1, minuti_primo=15, minuti_secondo=30, minuti_anticipo=60)],
         "app_avvisi_codici": [],
         "app_avvisi_iscritti": [dict(id=1, responsabile="Tiziana", tutto=False, creato="2026-12-29T10:00:00+00:00")],
@@ -47,13 +49,14 @@ class Q:
     def order(s, *_, **__): return s
     def limit(s, *_): return s
     def range(s, i, f): s.r = (i, f); return s
-    def eq(s, c, v): s.f.append((c, v)); return s
+    def eq(s, c, v): s.f.append(lambda r: r.get(c) == v); return s
+    def neq(s, c, v): s.f.append(lambda r: r.get(c) not in (None, v)); return s
     def insert(s, v): s.op, s.val = "insert", v; return s
     def update(s, v): s.op, s.val = "update", v; return s
     def delete(s): s.op = "delete"; return s
     def execute(s):
         righe = s.db[s.nome]
-        trovate = [r for r in righe if all(r.get(c) == v for c, v in s.f)]
+        trovate = [r for r in righe if all(f(r) for f in s.f)]
         if s.op == "insert":
             righe.append(dict(s.val)); trovate = [s.val]
         elif s.op == "update":
@@ -236,20 +239,61 @@ def test_turni_da_controllare():
     assert "senza operatore" in r[0][2] and "Rossi 18:00-06:00" in r[1][2]
 
 
+def apri_impostazioni(at, voce):
+    at.sidebar.radio[0].set_value("Impostazioni").run()
+    at.get("button_group")[0].set_value(voce).run()
+
+
 def test_tutte_le_sezioni_si_aprono(monkeypatch):
     at, _ = apri(monkeypatch, "rino")
-    for voce in list(at.sidebar.radio[0].options):
-        nome = voce.split(": ", 1)[1]
-        if nome in ("Controllo in tempo reale", "Archivio foto"):  # chiedono tabelle e file che il database finto non ha
+    voci = [o.split(": ", 1)[1] for o in at.sidebar.radio[0].options]
+    assert voci[0] == "Gestione turni" and voci[-1] == "Impostazioni"
+    for voce in voci[:-1]:
+        if voce == "Archivio foto":  # chiede i file, che il database finto non ha
             continue
-        at.sidebar.radio[0].set_value(nome).run()
-        assert not at.exception and at.subheader, nome
+        at.sidebar.radio[0].set_value(voce).run()
+        assert not at.exception and at.subheader[0].value == voce
+    for voce in ("Dipendenti", "Postazioni", "Notifiche responsabili", "Controllo posizione", "Pulizia archivio", "Registro modifiche"):
+        apri_impostazioni(at, voce)
+        assert not at.exception and at.subheader[0].value == voce
+
+
+def test_nuovo_turno_ed_eliminazione(monkeypatch):
+    at, db = apri(monkeypatch, "rino")
+    at.selectbox(key="nuovo_op").select("Verdi Luca (G020)").run()
+    at.date_input(key="nuovo_data").set_value(OGGI + timedelta(days=2)).run()
+    at.text_input(key="nuovo_inizio").input("18.00").run()
+    assert "ha già un turno" in at.warning[0].value and at.button(key="nuovo_salva").disabled
+    at.checkbox(key="nuovo_doppio").check().run()
+    at.button(key="nuovo_salva").click().run()
+    nuovo = db.d["turni"][-1]
+    assert not at.exception and "Salvato" in at.success[0].value and len(db.d["turni"]) == 5
+    assert (nuovo["id_guardia"], nuovo["id_postazione"], nuovo["data"], nuovo["ora_inizio_prevista"]) == ("G020", "P031", G(2), "18:00")
+    assert db.d["audit_log"][-1]["azione"] == "CREAZIONE_TURNO"
+    at.text_input(key="nuovo_fine").input("boh").run()
+    assert any("orari" in e.value for e in at.error)
+    assert at.button(key="elimina_salva").disabled, "senza spunte non si elimina"
+
+
+def test_mappa(monkeypatch):
+    at, db = apri(monkeypatch, "rino")
+    t = db.d["turni"][3]
+    adesso = f"{G(0)} 00:00:01"
+    t.update(check_in_effettivo=adesso, gps_check_in="41.129500, 14.782100")
+    db.d["turni"].append(dict(t, id_turno="T5", id_guardia="G006", cognome_guardia="Rossi", gps_check_in="Non rilevata"))
+    db.d["turni"].append(dict(t, id_turno="T6", id_guardia="G020", cognome_guardia="Verdi"))
+    from datetime import datetime, timezone
+    db.d["app_posizioni"].append(dict(id_turno="T6", quando=datetime.now(timezone.utc).isoformat(), lat=41.2, lon=14.7, precisione=10, distanza=2500, simulata=False))
+    at.sidebar.radio[0].set_value("Mappa in tempo reale").run()
+    assert not at.exception and [m.value for m in at.metric[:3]] == ["3", "2", "1"]
+    stati = dict(zip(at.dataframe[0].value["Operatore"], at.dataframe[0].value["Stato"]))
+    assert "all'entrata" in stati["BIANCHI"] and "Nessuna posizione" in stati["Rossi"] and "Lontano" in stati["Verdi"]
 
 
 def test_pagina_notifiche(monkeypatch):
     import hashlib
     at, db = apri(monkeypatch, "rino")
-    at.sidebar.radio[0].set_value("Notifiche responsabili").run()
+    apri_impostazioni(at, "Notifiche responsabili")
     assert not at.exception and "Tiziana" in " ".join(m.value for m in at.markdown)
     at.button(key="avvisi_codice").click().run()
     assert not at.exception
@@ -264,5 +308,5 @@ def test_pagina_notifiche(monkeypatch):
 def test_notifiche_non_installate(monkeypatch):
     at, db = apri(monkeypatch, "rino")
     del db.d["app_avvisi_impostazioni"]
-    at.sidebar.radio[0].set_value("Notifiche responsabili").run()
+    apri_impostazioni(at, "Notifiche responsabili")
     assert not at.exception and "non sono ancora attive" in at.info[0].value

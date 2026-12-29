@@ -1,5 +1,6 @@
 import streamlit as st
 import pandas as pd
+import pydeck as pdk
 import os
 import time
 import re
@@ -30,23 +31,53 @@ st.markdown("""<style>
 .st-key-chat_assistente { position: fixed; right: 28px; bottom: 24px; width: auto; z-index: 1000; }
 .st-key-chat_assistente button { box-shadow: 0 4px 16px rgba(12, 20, 27, .3); min-height: 48px; }
 [data-testid="stPopoverBody"]:has(.st-key-ass_messaggi) { width: min(460px, calc(100vw - 24px)); max-height: 85vh; }
+[data-testid="stTable"] td, [data-testid="stTable"] th { vertical-align: top; font-size: .84rem; line-height: 1.45; padding: 8px 10px; }
+[data-testid="stTable"] th { background: #f3f5f7; }
+[data-testid="stMetric"] { padding: 12px 16px; }
+[data-testid="stMetricValue"] { font-size: 1.7rem; }
 </style>""", unsafe_allow_html=True)
 
 # --- SEZIONI DEL PANNELLO RESPONSABILI (nome: icona) ---
+VOCE_IMPOSTAZIONI = "Impostazioni"
 SEZIONI = {
-    "Copertura postazioni": "calendar_view_week",
-    "Controllo in tempo reale": "location_on",
-    "Notifiche responsabili": "notifications",
-    "Settimana del dipendente": "person",
     "Gestione turni": "edit_calendar",
+    "Copertura postazioni": "calendar_view_week",
+    "Settimana del dipendente": "person",
+    "Mappa in tempo reale": "map",
     "Riepilogo turni": "table_view",
+    "Archivio foto": "photo_library",
+    "Piano economico": "euro",
+    VOCE_IMPOSTAZIONI: "settings",
+}
+SEZIONI_IMPOSTAZIONI = {
     "Dipendenti": "group",
     "Postazioni": "apartment",
-    "Piano economico": "euro",
-    "Archivio foto": "photo_library",
+    "Notifiche responsabili": "notifications",
+    "Controllo posizione": "location_on",
     "Pulizia archivio": "delete_sweep",
     "Registro modifiche": "history",
 }
+
+def con_icona(elenco):
+    return lambda voce: f":material/{elenco[voce]}: {voce}"
+
+# --- NOMI DELLE COLONNE NELLE TABELLE ---
+COLONNE = {
+    "id_turno": "Turno", "data": "Data", "Mese_Anno": "Mese", "id_postazione": "Codice postazione", "nome_cliente": "Postazione",
+    "indirizzo_sede": "Indirizzo", "id_guardia": "Codice", "cognome": "Cognome", "nome": "Nome", "email": "Email", "cognome_guardia": "Operatore",
+    "ora_inizio_prevista": "Inizio", "ora_fine_prevista": "Fine", "check_in_effettivo": "Entrata", "check_out_effettivo": "Uscita",
+    "Ore_Turno": "Ore", "registrato_da": "Registrato da", "data_ora": "Quando", "autore": "Chi", "azione": "Azione", "dettagli": "Dettagli",
+}
+
+def tabella(df, colonne=None):
+    """Tabella di sola lettura con nomi di colonna leggibili."""
+    df = df[[c for c in colonne if c in df.columns]] if colonne else df
+    testi = df.select_dtypes(exclude="number").columns
+    st.dataframe(df.assign(**{c: df[c].astype(object).where(df[c].notna(), "") for c in testi}).rename(columns=COLONNE), use_container_width=True, hide_index=True)
+
+def titolo(testo, spiegazione):
+    st.subheader(testo)
+    st.caption(spiegazione)
 
 # --- GESTIONE FUSO ORARIO ITALIA ---
 FUSO_ITALIA = ZoneInfo("Europe/Rome")
@@ -232,10 +263,10 @@ def carica_dati():
     # Aggiungi colonna data_dt standardizzata
     if not df_turni.empty and 'data' in df_turni.columns:
         df_turni['data_dt'] = df_turni['data'].apply(analizza_data_completa)
-        df_turni['Mese_Anno'] = df_turni['data_dt'].apply(lambda d: d.strftime("%m/%Y") if pd.notna(d) else "Non Riconosciuto")
+        df_turni['Mese_Anno'] = df_turni['data_dt'].apply(lambda d: d.strftime("%m/%Y") if pd.notna(d) else "Non riconosciuto")
     else:
         df_turni['data_dt'] = None
-        df_turni['Mese_Anno'] = "Non Riconosciuto"
+        df_turni['Mese_Anno'] = "Non riconosciuto"
 
     return df_turni, df_dip, df_post
 
@@ -488,25 +519,45 @@ def raggio_turno(t, imp, raggi):
     """Distanza massima della postazione, se impostata; altrimenti quella generale."""
     return raggi.get(str(t["id_postazione"]).strip(), imp["raggio_metri"])
 
+COLORI_STATO = {"🔴": [200, 60, 50], "🟠": [224, 140, 30], "🟢": [40, 140, 90], "⚪": [110, 125, 138]}
+
+def coordinate(testo):
+    m = re.fullmatch(r"\s*(-?\d{1,2}\.\d+)\s*,\s*(-?\d{1,3}\.\d+)\s*", str(testo or ""))
+    return (float(m[1]), float(m[2])) if m else None
+
+def disegna_mappa(punti, vista, percorso=None, zone=None, chiave=None):
+    """Mappa che si sposta e si ingrandisce; passando su un punto compaiono i dettagli."""
+    strati = []
+    if zone:
+        strati.append(pdk.Layer("ScatterplotLayer", zone, get_position=["lon", "lat"], get_radius="raggio", get_fill_color=[31, 78, 107, 40],
+                                get_line_color=[31, 78, 107], stroked=True, line_width_min_pixels=1))
+    if percorso and len(percorso) > 1:
+        strati.append(pdk.Layer("PathLayer", [{"path": percorso}], get_path="path", get_color=[31, 78, 107, 150], width_min_pixels=3))
+    strati.append(pdk.Layer("ScatterplotLayer", punti, get_position=["lon", "lat"], get_fill_color="colore", get_radius=1, radius_min_pixels=9 if not percorso else 5,
+                            radius_max_pixels=9, get_line_color=[255, 255, 255], stroked=True, line_width_min_pixels=2, pickable=True))
+    if not percorso:
+        strati.append(pdk.Layer("TextLayer", punti, get_position=["lon", "lat"], get_text="nome", get_size=14, get_color=[23, 35, 45], get_pixel_offset=[0, -22],
+                                font_weight=600, font_family=pdk.types.String("Arial, sans-serif"), background=True, get_background_color=[255, 255, 255, 220], background_padding=[5, 3], character_set=pdk.types.String("auto")))
+    st.pydeck_chart(pdk.Deck(layers=strati, initial_view_state=vista, map_style="light",
+                             tooltip={"text": "{nome}\n{testo}"}), height=520, key=chiave)
+
+def inquadra(punti):
+    vista = pdk.data_utils.compute_view(pd.DataFrame(punti)[["lon", "lat"]])
+    return pdk.ViewState(latitude=vista.latitude, longitude=vista.longitude, zoom=min(vista.zoom - 0.5, 14) if len(punti) > 1 else 14)
+
 @st.fragment(run_every=30)
 def riquadro_in_servizio(imp):
     raggi = raggi_postazioni()
     adesso = ora_italiana()
     in_servizio = [t for t in turni_con_entrata() if not timbrato(t.get("check_out_effettivo")) and t["giorno"] >= data_italiana() - timedelta(days=1)]
-    st.markdown(f"#### In servizio adesso: {len(in_servizio)}")
-    st.caption(f"Aggiornato alle {adesso:%H:%M:%S}. Si aggiorna da solo ogni 30 secondi.")
-    if not in_servizio:
-        st.info("Nessun operatore ha un turno aperto.")
-        return
     righe, punti = [], []
     for t in in_servizio:
         u = supabase.table("app_posizioni").select("quando,lat,lon,precisione,distanza,simulata").eq("id_turno", t["id_turno"]).order("quando", desc=True).limit(1).execute().data
-        if not u:
-            stato, visto, dist = "⚪ Nessuna posizione dall'app", "-", None
-        else:
+        dist, punto = None, None
+        if u:
             u = u[0]
             quando = pd.to_datetime(u["quando"], utc=True).tz_convert(FUSO_ITALIA)
-            minuti, visto, dist = (adesso - quando).total_seconds() / 60, f"{quando:%H:%M}", u["distanza"]
+            minuti, visto, dist, punto = (adesso - quando).total_seconds() / 60, f"{quando:%H:%M}", u["distanza"], (u["lat"], u["lon"])
             if minuti >= MINUTI_SEGNALE_ASSENTE:
                 stato = f"🔴 Segnale assente da {int(minuti)} minuti"
             elif u["simulata"]:
@@ -515,29 +566,61 @@ def riquadro_in_servizio(imp):
                 stato = "🟠 Lontano dalla postazione"
             else:
                 stato = "🟢 In zona" if dist is not None else "⚪ Manca il punto della postazione"
-            punti.append({"lat": u["lat"], "lon": u["lon"]})
-        righe.append({"Operatore": t["cognome_guardia"], "Postazione": nome_postazione_da_id(t["id_postazione"]), "Entrata": f"{t['entrata']:%H:%M}",
-                      "Stato": stato, "Ultima posizione": visto, "Distanza (m)": dist})
-    st.dataframe(pd.DataFrame(righe), use_container_width=True, hide_index=True)
-    if punti:
-        st.map(pd.DataFrame(punti), size=20, color="#1f77b4")
+        else:
+            punto = coordinate(t.get("gps_check_in"))
+            stato = "⚪ Posizione registrata all'entrata" if punto else "⚪ Nessuna posizione"
+            visto = f"{t['entrata']:%H:%M}" if punto else "-"
+        luogo = nome_postazione_da_id(t["id_postazione"])
+        if punto:
+            punti.append({"nome": t["cognome_guardia"], "lat": punto[0], "lon": punto[1], "colore": COLORI_STATO[stato[0]],
+                          "testo": f"{luogo}\n{stato[2:]}\nPosizione delle {visto}"})
+        righe.append({"Operatore": t["cognome_guardia"], "Postazione": luogo, "Entrata": f"{t['entrata']:%H:%M}",
+                      "Stato": stato, "Posizione delle": visto, "Distanza (m)": dist})
 
-def pagina_controllo(adm):
-    st.subheader("Controllo in tempo reale")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("In servizio adesso", len(righe), border=True)
+    c2.metric("Sulla mappa", len(punti), border=True)
+    c3.metric("Da controllare", sum(r["Stato"][0] in "🔴🟠" for r in righe), border=True)
+    if not righe:
+        st.info("Nessun operatore ha un turno aperto.")
+        return
+    if punti:
+        nomi = ["Tutti"] + sorted({p["nome"] for p in punti})
+        if st.session_state.get("mappa_chi") not in nomi:
+            st.session_state["mappa_chi"] = "Tutti"
+        chi = st.selectbox("Inquadra", nomi, key="mappa_chi", width=280)
+        # L'inquadratura resta ferma tra un aggiornamento e l'altro, così non perdi lo zoom
+        gruppo = (chi, tuple(sorted(p["nome"] for p in punti)))
+        if st.session_state.get("mappa_gruppo") != gruppo:
+            st.session_state["mappa_gruppo"] = gruppo
+            st.session_state["mappa_vista"] = inquadra([p for p in punti if chi in ("Tutti", p["nome"])])
+        luoghi = supabase.table("app_luoghi").select("*").execute().data
+        zone = [{"lat": l["lat"], "lon": l["lon"], "raggio": l["raggio_metri"] or imp["raggio_metri"]} for l in luoghi]
+        disegna_mappa(punti, st.session_state["mappa_vista"], zone=zone, chiave="mappa_servizio")
+        st.caption("Verde in zona, arancione lontano dalla postazione, rosso segnale assente o falsificato, grigio posizione registrata solo all'entrata. "
+                   f"Aggiornata alle {adesso:%H:%M:%S}, si aggiorna da sola ogni 30 secondi.")
+    st.dataframe(pd.DataFrame(righe), use_container_width=True, hide_index=True)
+
+def leggi_impostazioni_controllo():
     try:
-        imp = supabase.table("app_impostazioni").select("*").eq("id", 1).execute().data[0]
+        return supabase.table("app_impostazioni").select("*").eq("id", 1).execute().data[0]
     except Exception:
         st.info("Questa sezione si attiva quando l'app operatori viene collegata al database.")
-        return
-    tab_ora, tab_turno, tab_luoghi, tab_imp = st.tabs(["In servizio", "Dettaglio turno", "Punti delle postazioni", "Impostazioni"])
+        return None
 
+def pagina_mappa():
+    titolo("Mappa in tempo reale", "Dove si trovano gli operatori in servizio.")
+    imp = leggi_impostazioni_controllo()
+    if imp is None:
+        return
+    tab_ora, tab_turno = st.tabs(["Adesso", "Percorso di un turno"])
     with tab_ora:
         if not imp["attivo"]:
-            st.warning("Il controllo della posizione è spento. Si accende dalla scheda Impostazioni.")
+            st.info("Il controllo durante il turno è spento: la mappa mostra la posizione registrata all'entrata. Per seguire gli spostamenti accendilo in Impostazioni, Controllo posizione.")
         riquadro_in_servizio(imp)
 
     with tab_turno:
-        scelte = {f"{t['giorno']:%d/%m/%Y} — {nome_turno(t)} ({t['id_turno']})": t for t in turni_con_entrata()}
+        scelte = {f"{t['giorno']:%d/%m/%Y}, {nome_turno(t)} ({t['id_turno']})": t for t in turni_con_entrata()}
         scelta = st.selectbox("Turno (ultimi 30 giorni)", list(scelte), index=None, placeholder="Scegli un turno")
         if scelta:
             t = scelte[scelta]
@@ -545,14 +628,18 @@ def pagina_controllo(adm):
             raggio = raggio_turno(t, imp, raggi_postazioni())
             verifiche = supabase.table("app_controlli").select("*").eq("id_turno", t["id_turno"]).order("numero").execute().data
             fine = t["uscita"] or ora_italiana()
-            st.markdown(f"Entrata **{t['entrata']:%H:%M}**, uscita **{f'{fine:%H:%M}' if t['uscita'] else 'non registrata'}**, posizioni ricevute **{len(df)}**")
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Entrata", f"{t['entrata']:%H:%M}", border=True)
+            c2.metric("Uscita", f"{fine:%H:%M}" if t["uscita"] else "Non registrata", border=True)
+            c3.metric("Posizioni ricevute", len(df), border=True)
             if df.empty and not verifiche:
                 st.info("Per questo turno l'app non ha inviato posizioni.")
             else:
                 if not df.empty:
-                    mappa = df[["lat", "lon"]].assign(colore=["#d9534f" if f else "#1f77b4" for f in fuori_zona(df, raggio)])
-                    st.map(mappa, color="colore", size=8)
-                    st.caption("In blu le posizioni in zona, in rosso quelle lontane dalla postazione.")
+                    punti = [{"nome": f"{r.quando:%H:%M}", "lat": r.lat, "lon": r.lon, "colore": COLORI_STATO["🟠" if fuori else "🟢"],
+                              "testo": "Lontano dalla postazione" if fuori else "In zona"} for r, fuori in zip(df.itertuples(), fuori_zona(df, raggio))]
+                    disegna_mappa(punti, inquadra(punti), percorso=df[["lon", "lat"]].values.tolist(), chiave="mappa_percorso")
+                    st.caption("Verde in zona, arancione lontano dalla postazione. Passa su un punto per vedere l'ora.")
                 eventi = eventi_turno(df, t["entrata"], fine, raggio, imp["minuti_controllo"], imp["minuti_risposta"], verifiche)
                 if eventi:
                     st.dataframe(pd.DataFrame([{"Evento": e[1], "Quando": e[2]} for e in eventi]), use_container_width=True, hide_index=True)
@@ -561,6 +648,13 @@ def pagina_controllo(adm):
                 colonne = st.columns(3)
                 for i, v in enumerate(verifiche):
                     colonne[i % 3].image(v["foto"], caption=f"Verifica {v['numero']}", use_container_width=True)
+
+def pagina_controllo(adm):
+    titolo("Controllo posizione", "Accensione del controllo durante il turno e punti delle postazioni.")
+    imp = leggi_impostazioni_controllo()
+    if imp is None:
+        return
+    tab_imp, tab_luoghi = st.tabs(["Controllo", "Punti delle postazioni"])
 
     with tab_luoghi:
         st.write("Il punto della postazione serve a calcolare la distanza dell'operatore. Se manca, si usa la posizione registrata all'entrata.")
@@ -576,13 +670,13 @@ def pagina_controllo(adm):
                 raggio_l = st.number_input("Distanza massima per questa postazione (metri)", 0, 20000, (att or {}).get("raggio_metri") or 0, step=50,
                                            help=f"Lascia 0 per usare quella generale ({imp['raggio_metri']} metri). Aumentala per le aree grandi.")
                 if st.form_submit_button("Salva il punto", type="primary"):
-                    m = re.fullmatch(r"\s*(-?\d{1,2}\.\d+)\s*,\s*(-?\d{1,3}\.\d+)\s*", coord)
-                    if not m or abs(float(m[1])) > 90 or abs(float(m[2])) > 180:
+                    punto = coordinate(coord)
+                    if not punto or abs(punto[0]) > 90 or abs(punto[1]) > 180:
                         st.error("Scrivi le coordinate così: 41.123456, 14.123456")
                     elif 0 < raggio_l < 50:
                         st.error("La distanza deve essere almeno 50 metri, oppure 0 per usare quella generale.")
                     else:
-                        supabase.table("app_luoghi").upsert({"id_postazione": id_l, "lat": float(m[1]), "lon": float(m[2]), "raggio_metri": int(raggio_l) or None}).execute()
+                        supabase.table("app_luoghi").upsert({"id_postazione": id_l, "lat": punto[0], "lon": punto[1], "raggio_metri": int(raggio_l) or None}).execute()
                         registra_log(adm["nome"], "PUNTO_POSTAZIONE", f"Punto di {id_l}: {coord.strip()}, distanza {raggio_l or 'generale'}")
                         st.rerun()
             if att:
@@ -638,9 +732,9 @@ def render_settimana_dipendente(turni_dip, data_rif, etichetta):
 
     # Metriche riepilogo
     m1, m2, m3 = st.columns(3)
-    m1.metric("Turni nella settimana", len(settimana))
-    m2.metric("Ore complessive", round(settimana['Ore_Turno'].sum(), 2))
-    m3.metric("Postazioni diverse", settimana['Nome_Postazione'].nunique())
+    m1.metric("Turni nella settimana", len(settimana), border=True)
+    m2.metric("Ore complessive", round(settimana['Ore_Turno'].sum(), 2), border=True)
+    m3.metric("Postazioni diverse", settimana['Nome_Postazione'].nunique(), border=True)
 
     # Matrice Postazione x Giorno
     st.markdown("##### Riepilogo: postazioni per giorno")
@@ -672,8 +766,8 @@ def render_settimana_dipendente(turni_dip, data_rif, etichetta):
         tg = settimana[settimana['data_dt'] == g]
         if tg.empty:
             righe_dett.append({
-                "Giorno": etichetta_g, "Turno ID": "-", "Postazione": "Riposo",
-                "Orario": "-", "Ore": "-", "Entrata (Check-in)": "-", "Uscita (Check-out)": "-"
+                "Giorno": etichetta_g, "Turno": "-", "Postazione": "Riposo",
+                "Orario": "-", "Ore": "-", "Entrata": "-", "Uscita": "-"
             })
         else:
             for _, t in tg.sort_values(by='ora_inizio_prevista').iterrows():
@@ -681,14 +775,131 @@ def render_settimana_dipendente(turni_dip, data_rif, etichetta):
                 cout = t.get('check_out_effettivo', '')
                 righe_dett.append({
                     "Giorno": etichetta_g,
-                    "Turno ID": t.get('id_turno', ''),
+                    "Turno": t.get('id_turno', ''),
                     "Postazione": t['Nome_Postazione'],
                     "Orario": f"{t.get('ora_inizio_prevista', '-')} - {t.get('ora_fine_prevista', '-')}",
                     "Ore": t['Ore_Turno'],
-                    "Entrata (Check-in)": cin if timbrato(cin) else "Non timbrato",
-                    "Uscita (Check-out)": cout if timbrato(cout) else "Non timbrato"
+                    "Entrata": cin if timbrato(cin) else "Non timbrato",
+                    "Uscita": cout if timbrato(cout) else "Non timbrato"
                 })
     st.dataframe(pd.DataFrame(righe_dett), use_container_width=True, hide_index=True)
+
+# --- GESTIONE TURNI ---
+def scelte_postazioni():
+    return {f"{r['nome_cliente']} ({r['id_postazione']})": r["id_postazione"]
+            for _, r in df_post.sort_values("nome_cliente", key=lambda c: c.astype(str).str.lower()).iterrows()}
+
+def scelte_operatori():
+    return {f"{r['cognome']} {r.get('nome') or ''} ({r['id_guardia']})": r
+            for _, r in df_dip.sort_values("cognome", key=lambda c: c.astype(str).str.lower()).iterrows()}
+
+def settimana_postazioni(lunedi):
+    """Una riga per postazione e una colonna per giorno, con chi è di turno."""
+    giorni = [lunedi + timedelta(days=i) for i in range(7)]
+    in_settimana = df_turni["data_dt"].isin(giorni)
+    # Restano visibili anche le postazioni coperte solo la settimana prima: potrebbero essere scoperte per dimenticanza
+    prima = df_turni["data_dt"].isin([g - timedelta(days=7) for g in giorni])
+    turni = df_turni[in_settimana]
+    righe = []
+    for id_p in sorted(set(df_turni[in_settimana | prima]["id_postazione"]), key=lambda i: nome_postazione_da_id(i).lower()):
+        riga = {"Postazione": nome_postazione_da_id(id_p)}
+        for i, g in enumerate(giorni):
+            del_giorno = turni[(turni["id_postazione"] == id_p) & (turni["data_dt"] == g)].sort_values("ora_inizio_prevista")
+            riga[f"{GIORNI_BREVI[i]} {g:%d/%m}"] = "\n\n".join(f"{t['cognome_guardia']}  \n{t['ora_inizio_prevista']}‑{t['ora_fine_prevista']}" for _, t in del_giorno.iterrows())
+        righe.append(riga)
+    return turni, pd.DataFrame(righe)
+
+def pagina_turni(adm):
+    titolo("Gestione turni", "La settimana di tutte le postazioni, i nuovi turni e quelli da togliere.")
+    tab_sett, tab_nuovo, tab_elimina = st.tabs(["Settimana", "Nuovo turno", "Elenco ed eliminazione"])
+
+    with tab_sett:
+        giorno = st.date_input("Settimana del giorno", value=data_italiana(), key="turni_settimana", format="DD/MM/YYYY", width=220)
+        lunedi = giorno - timedelta(days=giorno.weekday())
+        turni, griglia = settimana_postazioni(lunedi)
+        if griglia.empty:
+            st.info("Nessun turno in questa settimana.")
+        else:
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Turni", len(turni), border=True)
+            c2.metric("Operatori impegnati", turni["cognome_guardia"].nunique(), border=True)
+            c3.metric("Ore previste", f"{turni.apply(estrai_ore_t, axis=1).sum() if len(turni) else 0:.0f}", border=True)
+            colonna_oggi = f"{GIORNI_BREVI[data_italiana().weekday()]} {data_italiana():%d/%m}"
+            stile = griglia.style.map(lambda v: "background-color: #fdf3e1" if v == "" else "")
+            if colonna_oggi in griglia.columns:
+                stile = stile.set_properties(subset=[colonna_oggi], **{"font-weight": "600"})
+            st.table(stile.hide(axis="index"))
+            st.caption("Le caselle colorate sono giorni senza turni. Oggi è in grassetto.")
+
+    with tab_nuovo:
+        esito = st.session_state.pop("turno_salvato", None)
+        if esito:
+            st.success(esito)
+        postazioni, operatori = scelte_postazioni(), scelte_operatori()
+        if not postazioni or not operatori:
+            st.info("Prima aggiungi almeno una postazione e un dipendente nelle Impostazioni.")
+        else:
+            with st.container(border=True):
+                c1, c2 = st.columns(2)
+                scelta_p = c1.selectbox("Postazione", list(postazioni), key="nuovo_post")
+                scelta_o = c2.selectbox("Operatore", list(operatori), key="nuovo_op")
+                c3, c4, c5 = st.columns(3)
+                giorno_n = c3.date_input("Data del servizio", value=data_italiana(), key="nuovo_data", format="DD/MM/YYYY")
+                inizio = c4.text_input("Ora di inizio", value="22:00", key="nuovo_inizio")
+                fine = c5.text_input("Ora di fine", value="06:00", key="nuovo_fine")
+                op = operatori[scelta_o]
+                id_g, cognome = str(op["id_guardia"]).strip(), str(op["cognome"]).strip()
+                da, al = assistente.normalizza_ora(inizio), assistente.normalizza_ora(fine)
+                impegni = turni_del_dipendente(id_g, cognome)
+                impegni = impegni[impegni["data_dt"] == giorno_n]
+                confermato = True
+                if not impegni.empty:
+                    elenco = "; ".join(f"{nome_postazione_da_id(t['id_postazione'])} {t['ora_inizio_prevista']}-{t['ora_fine_prevista']}" for _, t in impegni.iterrows())
+                    st.warning(f"{cognome} ha già un turno il {giorno_n:%d/%m/%Y}: {elenco}")
+                    confermato = st.checkbox("Aggiungi comunque un secondo turno", key="nuovo_doppio")
+                if not da or not al:
+                    st.error("Scrivi gli orari così: 22:00")
+                elif st.button("Salva il turno", type="primary", key="nuovo_salva", disabled=not confermato):
+                    nuovo = {"id_turno": f"T{int(time.time() * 1000)}", "data": f"{giorno_n:%d/%m/%Y}", "id_guardia": id_g, "cognome_guardia": cognome,
+                             "id_postazione": postazioni[scelta_p], "ora_inizio_prevista": da, "ora_fine_prevista": al, "registrato_da": adm["nome"]}
+                    try:
+                        supabase.table("turni").insert(nuovo).execute()
+                    except Exception as e:
+                        st.error(f"Turno non salvato: {e}")
+                    else:
+                        registra_log(adm["nome"], "CREAZIONE_TURNO", f"Creato turno {nuovo['id_turno']} per {cognome} in data {nuovo['data']}" + (" [FORZATO]" if len(impegni) else ""))
+                        st.session_state["turno_salvato"] = f"Salvato: {cognome}, {giorno_n:%d/%m/%Y} {da}-{al}, {scelta_p}."
+                        st.session_state.pop("nuovo_doppio", None)
+                        st.rerun()
+
+    with tab_elimina:
+        eliminati = st.session_state.pop("turni_eliminati", 0)
+        if eliminati:
+            st.success(f"Turni eliminati: {eliminati}.")
+        c1, c2 = st.columns([2, 1], vertical_alignment="bottom")
+        postazioni = scelte_postazioni()
+        scelta_e = c1.selectbox("Postazione", list(postazioni), key="elimina_post") if postazioni else None
+        passati = c2.toggle("Mostra anche i turni passati", key="elimina_passati")
+        elenco = df_turni[df_turni["id_postazione"] == postazioni.get(scelta_e)]
+        if not passati:
+            elenco = elenco[elenco["data_dt"].apply(lambda d: isinstance(d, date) and d >= data_italiana())]
+        elenco = elenco.sort_values("data_dt", ascending=not passati, na_position="last")
+        if elenco.empty:
+            st.info("Nessun turno da mostrare per questa postazione.")
+        else:
+            vista = elenco[["id_turno", "data", "cognome_guardia", "ora_inizio_prevista", "ora_fine_prevista", "check_in_effettivo", "check_out_effettivo"]].fillna("").rename(columns=COLONNE)
+            vista.insert(0, "Elimina", False)
+            scelti = st.data_editor(vista, use_container_width=True, hide_index=True, disabled=[c for c in vista.columns if c != "Elimina"],
+                                    key=f"elimina_tabella_{postazioni[scelta_e]}_{passati}_{len(elenco)}")
+            ids = scelti[scelti["Elimina"]]["Turno"].tolist()
+            sicuro = st.checkbox(f"Confermo: elimina per sempre i turni spuntati ({len(ids)})", key="elimina_conferma", disabled=not ids)
+            if st.button("Elimina i turni spuntati", disabled=not (ids and sicuro), key="elimina_salva"):
+                for tid in ids:
+                    supabase.table("turni").delete().eq("id_turno", tid).execute()
+                registra_log(adm["nome"], "CANCELLAZIONE_TURNI", f"Eliminati turni da {scelta_e}: {ids}")
+                st.session_state["turni_eliminati"] = len(ids)
+                st.session_state.pop("elimina_conferma", None)
+                st.rerun()
 
 # --- ASSISTENTE TURNI (chat laterale: foto, testo e voce letti da Claude) ---
 NOMI_OPERAZIONE = {"crea": "Nuovo turno", "modifica": "Modifica", "elimina": "Elimina"}
@@ -839,7 +1050,7 @@ PAGINA_AVVISI = "https://gufi-della-notte.netlify.app/avvisi.html"
 LETTERE_CODICE = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 def pagina_notifiche(adm):
-    st.subheader("Notifiche responsabili")
+    titolo("Notifiche responsabili", "Avvisi sul telefono per ritardi, uscite anticipate e modifiche.")
     try:
         imp = supabase.table("app_avvisi_impostazioni").select("minuti_primo,minuti_secondo,minuti_anticipo").eq("id", 1).execute().data[0]
         telefoni = supabase.table("app_avvisi_iscritti").select("id,responsabile,tutto,creato").order("creato").execute().data
@@ -913,8 +1124,8 @@ if not st.session_state["autenticato"]:
         with tab_user:
             st.info("Accedi con il tuo Cognome e la tua Password personale.")
             with st.form("form_login_op"):
-                cognome_input = st.text_input("Cognome:")
-                pwd_input = st.text_input("Password:", type="password")
+                cognome_input = st.text_input("Cognome")
+                pwd_input = st.text_input("Password", type="password")
                 btn_op = st.form_submit_button("Accedi", type="primary", use_container_width=True)
                 if btn_op:
                     val_cognome = cognome_input.strip().lower()
@@ -943,8 +1154,8 @@ if not st.session_state["autenticato"]:
 
         with tab_admin:
             with st.form("form_login_adm"):
-                adm_user = st.selectbox("Seleziona Utente:", list(CREDENZIALI_ADMIN.keys()), format_func=lambda x: CREDENZIALI_ADMIN[x]["nome"])
-                adm_pwd = st.text_input("Password:", type="password")
+                adm_user = st.selectbox("Utente", list(CREDENZIALI_ADMIN.keys()), format_func=lambda x: CREDENZIALI_ADMIN[x]["nome"])
+                adm_pwd = st.text_input("Password", type="password")
                 btn_adm = st.form_submit_button("Accedi", type="primary", use_container_width=True)
                 if btn_adm:
                     pwd_admin = CREDENZIALI_ADMIN[adm_user]["password"]
@@ -1139,7 +1350,7 @@ if st.session_state["ruolo"] == "operatore":
     # 2. LA MIA SETTIMANA
     with tab_settimana_op:
         st.subheader("Le Mie Postazioni della Settimana")
-        data_rif_op = st.date_input("Settimana contenente il giorno:", value=data_italiana(), key="dt_ref_op_sett", format="DD/MM/YYYY")
+        data_rif_op = st.date_input("Settimana del giorno", value=data_italiana(), key="dt_ref_op_sett", format="DD/MM/YYYY")
         render_settimana_dipendente(turni_miei, data_rif_op, f"{op['nome']}")
 
     # 3. SCHEDA STORICO COMPLETO PASSATI
@@ -1159,20 +1370,20 @@ if st.session_state["ruolo"] == "operatore":
                 nome_p_s = p_r.iloc[0]['nome_cliente'] if not p_r.empty else id_p_s
 
                 recap_storico.append({
-                    "Turno ID": r_s.get('id_turno', ''),
+                    "Turno": r_s.get('id_turno', ''),
                     "Data": r_s.get('data', ''),
                     "Mese": r_s.get('Mese_Anno', ''),
                     "Postazione": nome_p_s,
-                    "Orario Previsto": f"{r_s.get('ora_inizio_prevista', '-')} - {r_s.get('ora_fine_prevista', '-')}",
-                    "Entrata (Check-in)": r_s.get('check_in_effettivo', '-'),
-                    "Uscita (Check-out)": r_s.get('check_out_effettivo', '-')
+                    "Orario": f"{r_s.get('ora_inizio_prevista', '-')} - {r_s.get('ora_fine_prevista', '-')}",
+                    "Entrata": r_s.get('check_in_effettivo', '-'),
+                    "Uscita": r_s.get('check_out_effettivo', '-')
                 })
 
             df_st_view = pd.DataFrame(recap_storico)
-            mesi_storico = ["Tutti i Mesi"] + sorted([m for m in df_st_view['Mese'].dropna().unique() if m != 'Non Riconosciuto'], reverse=True)
-            scelta_m_op = st.selectbox("Filtra Storico per Mese:", mesi_storico, key="filtro_storico_op")
+            mesi_storico = ["Tutti i mesi"] + sorted([m for m in df_st_view['Mese'].dropna().unique() if m != 'Non riconosciuto'], reverse=True)
+            scelta_m_op = st.selectbox("Mese", mesi_storico, key="filtro_storico_op")
 
-            if scelta_m_op != "Tutti i Mesi":
+            if scelta_m_op != "Tutti i mesi":
                 df_st_view = df_st_view[df_st_view['Mese'] == scelta_m_op]
 
             st.dataframe(df_st_view, use_container_width=True, hide_index=True)
@@ -1207,36 +1418,47 @@ if st.session_state["ruolo"] == "operatore":
 # -------------------------------------------------------------------------------------------------
 if st.session_state["ruolo"] == "admin":
     adm = st.session_state["utente_corrente"]
-    c_top1, c_top2 = st.columns([4, 1.2])
-    with c_top1:
-        st.markdown(f"**I Gufi della Notte**  \n{adm['nome']}")
-    with c_top2:
-        if st.button("Esci", use_container_width=True):
-            registra_log(adm["nome"], "LOGOUT", "Disconnessione admin")
-            st.session_state["autenticato"] = False
-            st.rerun()
-
     # L'assistente è solo per Tiziana, che inserisce i turni
     if adm["id"] == "tiziana":
         chat_assistente(adm)
     st.logo("app/icone/logo.png", size="large")
-    menu_admin = st.sidebar.radio("Sezione", list(SEZIONI), format_func=lambda v: f":material/{SEZIONI[v]}: {v}", label_visibility="collapsed")
+    menu_admin = st.sidebar.radio("Sezione", list(SEZIONI), format_func=con_icona(SEZIONI), label_visibility="collapsed")
+    st.sidebar.divider()
+    st.sidebar.caption(adm["nome"])
+    if st.sidebar.button("Esci", icon=":material/logout:", use_container_width=True):
+        registra_log(adm["nome"], "LOGOUT", "Disconnessione admin")
+        st.session_state["autenticato"] = False
+        st.rerun()
 
-    if menu_admin == VOCE_NOTIFICHE:
+    if menu_admin == VOCE_IMPOSTAZIONI:
+        st.markdown("**Impostazioni**")
+        menu_admin = st.segmented_control("Impostazioni", list(SEZIONI_IMPOSTAZIONI), default="Dipendenti", required=True,
+                                          format_func=con_icona(SEZIONI_IMPOSTAZIONI), label_visibility="collapsed", key="menu_impostazioni")
+
+    if menu_admin == "Gestione turni":
+        pagina_turni(adm)
+
+    elif menu_admin == VOCE_NOTIFICHE:
         pagina_notifiche(adm)
+
+    elif menu_admin == "Mappa in tempo reale":
+        pagina_mappa()
+
+    elif menu_admin == "Controllo posizione":
+        pagina_controllo(adm)
 
     # 1. VISTA POSTAZIONE SETTIMANALE
     elif menu_admin == "Copertura postazioni":
-        st.subheader("Copertura settimanale delle postazioni")
+        titolo("Copertura postazioni", "Turni e timbrature di una postazione, giorno per giorno.")
 
         c_sel_p, c_sel_d = st.columns([2.5, 1.5])
         with c_sel_p:
             map_p = {f"{r['id_postazione']} - {r['nome_cliente']}": str(r['id_postazione']).strip() for _, r in df_post.iterrows()} if not df_post.empty else {}
-            scelta_p_str = st.selectbox("Seleziona Postazione da monitorare:", list(map_p.keys())) if map_p else None
+            scelta_p_str = st.selectbox("Postazione", list(map_p.keys())) if map_p else None
             id_p_selezionato = map_p[scelta_p_str] if scelta_p_str else None
 
         with c_sel_d:
-            data_riferimento = st.date_input("Settimana contenente il giorno:", value=data_italiana(), key="dt_ref_post", format="DD/MM/YYYY")
+            data_riferimento = st.date_input("Settimana del giorno", value=data_italiana(), key="dt_ref_post", format="DD/MM/YYYY")
 
         if id_p_selezionato:
             inizio_sett = data_riferimento - timedelta(days=data_riferimento.weekday())
@@ -1257,18 +1479,18 @@ if st.session_state["ruolo"] == "admin":
                         cout = t.get('check_out_effettivo', '')
                         righe_sett.append({
                             "Giorno": f"{GIORNI_IT[i]} ({g_curr.strftime('%d/%m')})",
-                            "Turno ID": t.get('id_turno', ''),
-                            "Cognome Guardia": t.get('cognome_guardia', ''),
+                            "Turno": t.get('id_turno', ''),
+                            "Operatore": t.get('cognome_guardia', ''),
                             "Orario": f"{t.get('ora_inizio_prevista', '-')} - {t.get('ora_fine_prevista', '-')}",
-                            "Entrata (Check-in)": cin if timbrato(cin) else "Non timbrato",
-                            "Uscita (Check-out)": cout if timbrato(cout) else "Non timbrato",
-                            "Registrato Da": t.get('registrato_da', 'Sistema')
+                            "Entrata": cin if timbrato(cin) else "Non timbrato",
+                            "Uscita": cout if timbrato(cout) else "Non timbrato",
+                            "Registrato da": t.get('registrato_da', 'Sistema')
                         })
                 else:
                     righe_sett.append({
                         "Giorno": f"{GIORNI_IT[i]} ({g_curr.strftime('%d/%m')})",
-                        "Turno ID": "-", "Cognome Guardia": "Nessuna guardia", "Orario": "-",
-                        "Entrata (Check-in)": "-", "Uscita (Check-out)": "-", "Registrato Da": "-"
+                        "Turno": "-", "Operatore": "Nessuna guardia", "Orario": "-",
+                        "Entrata": "-", "Uscita": "-", "Registrato da": "-"
                     })
             st.dataframe(pd.DataFrame(righe_sett), use_container_width=True, hide_index=True)
 
@@ -1288,133 +1510,29 @@ if st.session_state["ruolo"] == "admin":
 
             c_dip, c_data = st.columns([2.5, 1.5])
             with c_dip:
-                scelta_dip_sett = st.selectbox("Seleziona Dipendente:", list(map_dip_sett.keys()), key="sel_dip_sett")
+                scelta_dip_sett = st.selectbox("Dipendente", list(map_dip_sett.keys()), key="sel_dip_sett")
             with c_data:
-                data_rif_dip = st.date_input("Settimana contenente il giorno:", value=data_italiana(), key="dt_ref_dip_sett", format="DD/MM/YYYY")
+                data_rif_dip = st.date_input("Settimana del giorno", value=data_italiana(), key="dt_ref_dip_sett", format="DD/MM/YYYY")
 
             id_dip_sel, cogn_dip_sel = map_dip_sett[scelta_dip_sett]
             turni_dip_sel = turni_del_dipendente(id_dip_sel, cogn_dip_sel)
             render_settimana_dipendente(turni_dip_sel, data_rif_dip, scelta_dip_sett)
 
-    # 2. GESTIONE TURNI PER POSTAZIONE
-    elif menu_admin == "Gestione turni":
-        st.subheader("Gestione turni")
-        if not df_post.empty:
-            for _, post in df_post.iterrows():
-                id_pst = str(post['id_postazione']).strip()
-                nome_pst = post['nome_cliente']
-
-                with st.expander(f"Postazione: {id_pst} — {nome_pst}"):
-                    turni_questa_post = df_turni[df_turni['id_postazione'] == id_pst].copy()
-
-                    if not turni_questa_post.empty:
-                        st.write("**Turni programmati (Seleziona per eliminare):**")
-
-                        df_del_view = turni_questa_post[['id_turno', 'data', 'cognome_guardia', 'ora_inizio_prevista', 'ora_fine_prevista', 'check_in_effettivo', 'check_out_effettivo']].copy()
-                        df_del_view.insert(0, "Seleziona", False)
-
-                        edited_del = st.data_editor(
-                            df_del_view,
-                            use_container_width=True,
-                            hide_index=True,
-                            key=f"editor_del_{id_pst}"
-                        )
-
-                        if st.button(f"Elimina Turni Selezionati da {nome_pst}", key=f"btn_del_{id_pst}", type="secondary"):
-                            selezionati_del = edited_del[edited_del['Seleziona'] == True]
-                            if not selezionati_del.empty:
-                                ids_del = selezionati_del['id_turno'].tolist()
-                                for tid in ids_del:
-                                    supabase.table("turni").delete().eq("id_turno", tid).execute()
-
-                                registra_log(adm["nome"], "CANCELLAZIONE_TURNI", f"Eliminati turni da {nome_pst}: {ids_del}")
-                                st.success(f"Eliminati {len(ids_del)} turni!")
-                                time.sleep(0.5)
-                                st.rerun()
-                            else:
-                                st.warning("Spunta almeno un turno da eliminare nella tabella.")
-                    else:
-                        st.info("Nessun turno programmato su questa postazione.")
-
-                    st.markdown("---")
-                    st.markdown("##### Aggiungi Turno:")
-                    with st.form(f"form_add_turno_{id_pst}"):
-                        c_t1, c_t2, c_t3 = st.columns(3)
-                        with c_t1:
-                            id_nuovo_t = f"T{int(time.time() * 1000)}"
-                            st.text_input("ID Turno (Generato Auto)", value=id_nuovo_t, disabled=True, key=f"id_t_{id_pst}")
-                            data_nuovo_t = st.date_input("Data Servizio", value=data_italiana(), key=f"d_t_{id_pst}", format="DD/MM/YYYY")
-                        with c_t2:
-                            scelte_g = [f"{r['cognome']} {r['nome']} ({r['id_guardia']})" for _, r in df_dip.iterrows()] if not df_dip.empty else ["Mirra Girolamo (G001)"]
-                            guardia_sel = st.selectbox("Dipendente Assegnato:", scelte_g, key=f"g_sel_{id_pst}")
-                        with c_t3:
-                            ora_ini = st.text_input("Ora Inizio Prevista", value="22:00", key=f"oi_{id_pst}")
-                            ora_fin = st.text_input("Ora Fine Prevista", value="06:00", key=f"of_{id_pst}")
-
-                        match_id = re.search(r'\((.*?)\)', guardia_sel)
-                        g_codice = match_id.group(1) if match_id else guardia_sel.split()[0]
-
-                        dip_trovato = df_dip[df_dip['id_guardia'].astype(str).str.strip().str.lower() == g_codice.lower()]
-                        cognome_selezionato = dip_trovato.iloc[0]['cognome'].strip() if not dip_trovato.empty else guardia_sel.split()[0]
-
-                        data_formattata_db = data_nuovo_t.strftime("%d/%m/%Y")
-
-                        # Controllo conflitti (confronto sulla data normalizzata)
-                        if df_turni.empty:
-                            conflitti = df_turni
-                        else:
-                            conflitti = df_turni[
-                                ((df_turni['id_guardia'].astype(str).str.strip().str.lower() == g_codice.lower()) |
-                                 (df_turni['cognome_guardia'].astype(str).str.strip().str.lower() == cognome_selezionato.lower())) &
-                                (df_turni['data_dt'] == data_nuovo_t)
-                            ]
-
-                        forza_creazione = False
-                        if not conflitti.empty:
-                            st.warning(f"Attenzione: il dipendente {guardia_sel} risulta già assegnato il giorno {data_formattata_db}!")
-                            forza_creazione = st.checkbox("Conferma comunque turno doppio", key=f"chk_force_{id_pst}")
-
-                        btn_crea = st.form_submit_button("Registra turno", type="primary")
-
-                        if btn_crea:
-                            if not conflitti.empty and not forza_creazione:
-                                st.error("Operazione bloccata: conferma la casella per il turno doppio.")
-                            else:
-                                record = {
-                                    "id_turno": str(id_nuovo_t).strip(),
-                                    "data": data_formattata_db,
-                                    "id_guardia": str(g_codice).strip(),
-                                    "cognome_guardia": str(cognome_selezionato).strip(),
-                                    "id_postazione": str(id_pst).strip(),
-                                    "ora_inizio_prevista": str(ora_ini).strip(),
-                                    "ora_fine_prevista": str(ora_fin).strip(),
-                                    "registrato_da": str(adm["nome"]).strip()
-                                }
-                                try:
-                                    supabase.table("turni").insert(record).execute()
-                                    nota = f"Creato turno {id_nuovo_t} per {cognome_selezionato} in data {data_formattata_db}" + (" [FORZATO]" if not conflitti.empty else "")
-                                    registra_log(adm["nome"], "CREAZIONE_TURNO", nota)
-                                    st.success("Turno salvato.")
-                                    time.sleep(0.8)
-                                    st.rerun()
-                                except Exception as err_db:
-                                    st.error(f"Errore nel salvataggio: {err_db}")
-
     # 3. RECAP GENERALE POSTAZIONI
     elif menu_admin == "Riepilogo turni":
-        st.subheader("Riepilogo turni")
+        titolo("Riepilogo turni", "Tutti i turni del mese, da scaricare in Excel.")
         if not df_turni.empty:
             recap_df = df_turni.merge(df_post[['id_postazione', 'nome_cliente', 'indirizzo_sede']], on='id_postazione', how='left')
-            tutti_i_mesi = ["Tutti i Mesi"] + sorted([m for m in recap_df['Mese_Anno'].dropna().unique() if m != "Non Riconosciuto"], reverse=True)
-            scelta_m = st.selectbox("Filtra per Mese:", tutti_i_mesi)
+            tutti_i_mesi = ["Tutti i mesi"] + sorted([m for m in recap_df['Mese_Anno'].dropna().unique() if m != "Non riconosciuto"], reverse=True)
+            scelta_m = st.selectbox("Mese", tutti_i_mesi, width=280)
 
-            view_recap = recap_df if scelta_m == "Tutti i Mesi" else recap_df[recap_df['Mese_Anno'] == scelta_m]
+            view_recap = recap_df if scelta_m == "Tutti i mesi" else recap_df[recap_df['Mese_Anno'] == scelta_m]
             colonne_show = ['id_turno', 'data', 'Mese_Anno', 'id_postazione', 'nome_cliente', 'indirizzo_sede', 'cognome_guardia', 'ora_inizio_prevista', 'ora_fine_prevista', 'check_in_effettivo', 'check_out_effettivo', 'registrato_da']
             colonne_show = [c for c in colonne_show if c in view_recap.columns]
-            st.dataframe(view_recap[colonne_show], use_container_width=True, hide_index=True)
+            tabella(view_recap[colonne_show])
 
             st.download_button(
-                "Scarica Recap (.CSV)",
+                "Scarica il file (CSV)",
                 data=view_recap[colonne_show].to_csv(index=False).encode('utf-8'),
                 file_name="recap_turni_supabase.csv",
                 mime="text/csv"
@@ -1422,24 +1540,24 @@ if st.session_state["ruolo"] == "admin":
 
     # 4. GESTIONE DIPENDENTI
     elif menu_admin == "Dipendenti":
-        st.subheader("Dipendenti")
-        tab_mod, tab_agg = st.tabs(["Modifica Dipendente Esistente / Password", "Aggiungi Nuovo Dipendente"])
+        titolo("Dipendenti", "Anagrafica degli operatori e password di accesso.")
+        tab_elenco, tab_mod, tab_agg = st.tabs(["Elenco", "Modifica o cambia password", "Nuovo dipendente"])
 
         with tab_mod:
             if not df_dip.empty:
                 opzioni_mod = {f"{r['cognome']} {r['nome']} ({r['id_guardia']})": str(r['id_guardia']).strip() for _, r in df_dip.iterrows()}
-                scelta_guardia_mod = st.selectbox("Seleziona Dipendente:", list(opzioni_mod.keys()))
+                scelta_guardia_mod = st.selectbox("Dipendente", list(opzioni_mod.keys()))
                 id_g_mod = opzioni_mod[scelta_guardia_mod]
                 riga_g = df_dip[df_dip['id_guardia'] == id_g_mod].iloc[0]
 
                 with st.form(f"form_modifica_{id_g_mod}"):
                     cm1, cm2 = st.columns(2)
                     with cm1:
-                        mod_cognome = st.text_input("Cognome (Username Login):", value=str(riga_g.get('cognome', '')))
-                        mod_nome = st.text_input("Nome:", value=str(riga_g.get('nome', '')))
+                        mod_cognome = st.text_input("Cognome (serve per accedere)", value=str(riga_g.get('cognome', '')))
+                        mod_nome = st.text_input("Nome", value=str(riga_g.get('nome', '')))
                     with cm2:
-                        mod_email = st.text_input("Email:", value=str(riga_g.get('email', '')))
-                        mod_pwd = st.text_input("Nuova Password (lascia vuoto per non cambiarla):", value="", type="password")
+                        mod_email = st.text_input("Email", value=str(riga_g.get('email', '')))
+                        mod_pwd = st.text_input("Nuova password (vuoto per non cambiarla)", value="", type="password")
 
                     if st.form_submit_button("Salva modifiche", type="primary"):
                         dati_mod = {
@@ -1458,14 +1576,14 @@ if st.session_state["ruolo"] == "admin":
             with st.form("form_nuovo_dipendente"):
                 c_d1, c_d2 = st.columns(2)
                 with c_d1:
-                    nuovo_id_g = st.text_input("Codice Guardia", value=f"G0{len(df_dip)+1:02d}")
-                    nuovo_cognome = st.text_input("Cognome (Username per Login)")
+                    nuovo_id_g = st.text_input("Codice", value=f"G0{len(df_dip)+1:02d}")
+                    nuovo_cognome = st.text_input("Cognome (serve per accedere)")
                     nuovo_nome = st.text_input("Nome")
                 with c_d2:
                     nuova_email = st.text_input("Email")
-                    nuova_pwd = st.text_input("Password Iniziale (almeno 6 caratteri)", type="password")
+                    nuova_pwd = st.text_input("Password iniziale (almeno 6 caratteri)", type="password")
 
-                if st.form_submit_button("Salva Nuovo Dipendente", type="primary"):
+                if st.form_submit_button("Salva il dipendente", type="primary"):
                     if not nuovo_cognome.strip():
                         st.error("Il cognome è obbligatorio.")
                     elif len(nuova_pwd.strip()) < 6:
@@ -1482,31 +1600,29 @@ if st.session_state["ruolo"] == "admin":
                         st.success(f"Dipendente {nuovo_cognome} registrato!")
                         st.rerun()
 
-        st.markdown("#### Anagrafica Attiva")
-        # La colonna password non viene più mostrata in tabella
-        colonne_anagrafica = [c for c in ['id_guardia', 'cognome', 'nome', 'email'] if c in df_dip.columns]
-        st.dataframe(df_dip[colonne_anagrafica], use_container_width=True, hide_index=True)
+        with tab_elenco:
+            tabella(df_dip.sort_values("cognome", key=lambda c: c.astype(str).str.lower()), ["id_guardia", "cognome", "nome", "email"])
 
     # 5. GESTIONE POSTAZIONI
     elif menu_admin == "Postazioni":
-        st.subheader("Postazioni")
-        tab_mod_p, tab_agg_p = st.tabs(["Modifica / Elimina Postazione Esistente", "Aggiungi Nuova Postazione"])
+        titolo("Postazioni", "Clienti e sedi dove si svolge il servizio.")
+        tab_elenco_p, tab_mod_p, tab_agg_p, tab_orfani = st.tabs(["Elenco", "Modifica o elimina", "Nuova postazione", "Turni da ricollegare"])
 
         with tab_mod_p:
             if not df_post.empty:
                 df_post_sorted = df_post.sort_values(by='id_postazione', ascending=True)
                 map_mod_p = {f"{r['id_postazione']} - {r['nome_cliente']}": str(r['id_postazione']).strip() for _, r in df_post_sorted.iterrows()}
 
-                scelta_p_mod = st.selectbox("Seleziona Postazione:", list(map_mod_p.keys()))
+                scelta_p_mod = st.selectbox("Postazione", list(map_mod_p.keys()))
                 id_pst_sel = map_mod_p[scelta_p_mod]
                 riga_post = df_post_sorted[df_post_sorted['id_postazione'] == id_pst_sel].iloc[0]
 
                 with st.form(f"form_modifica_post_{id_pst_sel}"):
                     cp_m1, cp_m2 = st.columns(2)
                     with cp_m1:
-                        mod_nome_post = st.text_input("Nome Cliente / Sede:", value=str(riga_post.get('nome_cliente', '')))
+                        mod_nome_post = st.text_input("Cliente o sede", value=str(riga_post.get('nome_cliente', '')))
                     with cp_m2:
-                        mod_ind_post = st.text_input("Indirizzo Completo (Google Maps):", value=str(riga_post.get('indirizzo_sede', '')))
+                        mod_ind_post = st.text_input("Indirizzo completo (per Google Maps)", value=str(riga_post.get('indirizzo_sede', '')))
 
                     n_turni_collegati = int((df_turni['id_postazione'] == id_pst_sel).sum()) if 'id_postazione' in df_turni.columns else 0
                     conferma_elimina = False
@@ -1516,9 +1632,9 @@ if st.session_state["ruolo"] == "admin":
 
                     c_salva, c_elimina = st.columns([1, 1])
                     with c_salva:
-                        btn_salva_p = st.form_submit_button("Salva Modifiche", type="primary", use_container_width=True)
+                        btn_salva_p = st.form_submit_button("Salva modifiche", type="primary", use_container_width=True)
                     with c_elimina:
-                        btn_elimina_p = st.form_submit_button("Elimina Postazione", type="secondary", use_container_width=True)
+                        btn_elimina_p = st.form_submit_button("Elimina postazione", type="secondary", use_container_width=True)
 
                     if btn_salva_p:
                         supabase.table("postazioni").update({
@@ -1541,12 +1657,12 @@ if st.session_state["ruolo"] == "admin":
             with st.form("form_nuova_postazione"):
                 c_p1, c_p2 = st.columns(2)
                 with c_p1:
-                    nuovo_id_p = st.text_input("ID Postazione", value=f"P0{len(df_post)+1:02d}")
-                    nuovo_nome_p = st.text_input("Nome Cliente / Sede")
+                    nuovo_id_p = st.text_input("Codice postazione", value=f"P0{len(df_post)+1:02d}")
+                    nuovo_nome_p = st.text_input("Cliente o sede")
                 with c_p2:
-                    nuovo_ind_p = st.text_input("Indirizzo Completo (per Google Maps)")
+                    nuovo_ind_p = st.text_input("Indirizzo completo (per Google Maps)")
 
-                if st.form_submit_button("Salva Nuova Postazione", type="primary"):
+                if st.form_submit_button("Salva la postazione", type="primary"):
                     if not nuovo_nome_p.strip():
                         st.error("Il nome del cliente è obbligatorio.")
                     else:
@@ -1560,74 +1676,70 @@ if st.session_state["ruolo"] == "admin":
                         st.rerun()
 
         # --- RECUPERO TURNI SENZA POSTAZIONE (ID non più esistente) ---
-        st.markdown("#### Turni senza postazione (da ricollegare)")
-        ids_validi = set(df_post['id_postazione']) if not df_post.empty else set()
-        turni_orfani = df_turni[~df_turni['id_postazione'].isin(ids_validi)] if 'id_postazione' in df_turni.columns else df_turni.iloc[0:0]
-        if turni_orfani.empty:
-            st.success("Tutti i turni sono collegati a una postazione esistente.")
-        else:
-            st.warning(f"Ci sono {len(turni_orfani)} turni collegati a un ID postazione che non esiste più (es. postazione eliminata o ID cambiato). Puoi ricollegarli qui sotto.")
-            for vecchio_id, gruppo in turni_orfani.groupby('id_postazione'):
-                etichetta_id = vecchio_id if vecchio_id else "(vuoto)"
-                with st.expander(f"ID non trovato: {etichetta_id} — {len(gruppo)} turni"):
-                    st.dataframe(gruppo[[c for c in ['id_turno', 'data', 'cognome_guardia', 'ora_inizio_prevista', 'ora_fine_prevista'] if c in gruppo.columns]], use_container_width=True, hide_index=True)
-                    if not df_post.empty:
-                        map_dest = {f"{r['id_postazione']} - {r['nome_cliente']}": r['id_postazione'] for _, r in df_post.iterrows()}
-                        dest_str = st.selectbox("Ricollega questi turni alla postazione:", list(map_dest.keys()), key=f"dest_orf_{etichetta_id}")
-                        if st.button("Ricollega turni", key=f"btn_orf_{etichetta_id}", type="primary"):
-                            id_dest = map_dest[dest_str]
-                            for tid in gruppo['id_turno'].tolist():
-                                supabase.table("turni").update({"id_postazione": id_dest}).eq("id_turno", tid).execute()
-                            registra_log(adm["nome"], "RICOLLEGA_TURNI", f"Spostati {len(gruppo)} turni da '{etichetta_id}' a {id_dest}")
-                            st.success(f"{len(gruppo)} turni ricollegati a {dest_str}!")
-                            time.sleep(0.5)
-                            st.rerun()
-                    else:
-                        st.info("Crea prima una postazione a cui ricollegare i turni.")
+        with tab_orfani:
+            ids_validi = set(df_post['id_postazione']) if not df_post.empty else set()
+            turni_orfani = df_turni[~df_turni['id_postazione'].isin(ids_validi)] if 'id_postazione' in df_turni.columns else df_turni.iloc[0:0]
+            if turni_orfani.empty:
+                st.success("Tutti i turni sono collegati a una postazione esistente.")
+            else:
+                st.warning(f"Ci sono {len(turni_orfani)} turni collegati a un ID postazione che non esiste più (es. postazione eliminata o ID cambiato). Puoi ricollegarli qui sotto.")
+                for vecchio_id, gruppo in turni_orfani.groupby('id_postazione'):
+                    etichetta_id = vecchio_id if vecchio_id else "(vuoto)"
+                    with st.expander(f"ID non trovato: {etichetta_id} — {len(gruppo)} turni"):
+                        tabella(gruppo, ['id_turno', 'data', 'cognome_guardia', 'ora_inizio_prevista', 'ora_fine_prevista'])
+                        if not df_post.empty:
+                            map_dest = {f"{r['id_postazione']} - {r['nome_cliente']}": r['id_postazione'] for _, r in df_post.iterrows()}
+                            dest_str = st.selectbox("Ricollega questi turni alla postazione:", list(map_dest.keys()), key=f"dest_orf_{etichetta_id}")
+                            if st.button("Ricollega turni", key=f"btn_orf_{etichetta_id}", type="primary"):
+                                id_dest = map_dest[dest_str]
+                                for tid in gruppo['id_turno'].tolist():
+                                    supabase.table("turni").update({"id_postazione": id_dest}).eq("id_turno", tid).execute()
+                                registra_log(adm["nome"], "RICOLLEGA_TURNI", f"Spostati {len(gruppo)} turni da '{etichetta_id}' a {id_dest}")
+                                st.success(f"{len(gruppo)} turni ricollegati a {dest_str}!")
+                                time.sleep(0.5)
+                                st.rerun()
+                        else:
+                            st.info("Crea prima una postazione a cui ricollegare i turni.")
 
-        st.markdown("#### Elenco Postazioni Attive (Ordinate per ID)")
-        st.dataframe(df_post.sort_values(by='id_postazione', ascending=True), use_container_width=True, hide_index=True)
+        with tab_elenco_p:
+            tabella(df_post, ["id_postazione", "nome_cliente", "indirizzo_sede"])
 
     # 6. PIANO ECONOMICO
     elif menu_admin == "Piano economico":
-        st.subheader("Piano economico")
+        titolo("Piano economico", "Ore previste dai turni, per dipendente e per postazione.")
         tab_eco_fatturato, tab_eco_dettaglio = st.tabs([
-            "1. Ore Lavorate per Mese",
-            "2. Dettaglio Ore Postazione & Elenco Guardie"
+            "Ore per dipendente",
+            "Ore per postazione"
         ])
 
         with tab_eco_fatturato:
             if not df_turni.empty:
-                st.markdown("#### Ore Svolte per Dipendente Suddivise per Mese")
-
                 df_calc = df_turni.copy()
                 df_calc['Ore_Turno'] = df_calc.apply(estrai_ore_t, axis=1)
 
-                mesi_validi = sorted([m for m in df_calc['Mese_Anno'].dropna().unique() if m != "Non Riconosciuto"], reverse=True)
-                mesi_validi = ["Tutti i Mesi"] + mesi_validi if mesi_validi else ["Tutti i Mesi"]
+                mesi_validi = sorted([m for m in df_calc['Mese_Anno'].dropna().unique() if m != "Non riconosciuto"], reverse=True)
+                mesi_validi = ["Tutti i mesi"] + mesi_validi if mesi_validi else ["Tutti i mesi"]
 
-                col_m_eco, _ = st.columns([2, 2])
-                with col_m_eco:
-                    mese_scelto_eco = st.selectbox("Seleziona Mese:", mesi_validi)
+                mese_scelto_eco = st.selectbox("Mese", mesi_validi, width=280)
 
-                df_calc_filtro = df_calc if mese_scelto_eco == "Tutti i Mesi" else df_calc[df_calc['Mese_Anno'] == mese_scelto_eco]
+                df_calc_filtro = df_calc if mese_scelto_eco == "Tutti i mesi" else df_calc[df_calc['Mese_Anno'] == mese_scelto_eco]
                 tot_dip_mese = df_calc_filtro.groupby(['cognome_guardia', 'Mese_Anno'])['Ore_Turno'].sum().reset_index()
-                tot_dip_mese.columns = ['Cognome Dipendente', 'Mese', 'Ore Svolte']
-                tot_dip_mese['Ore Svolte'] = tot_dip_mese['Ore Svolte'].round(2)
-                st.dataframe(tot_dip_mese.sort_values(by=['Mese', 'Cognome Dipendente']), use_container_width=True, hide_index=True)
+                tot_dip_mese.columns = ['Operatore', 'Mese', 'Ore']
+                tot_dip_mese['Ore'] = tot_dip_mese['Ore'].round(2)
+                st.dataframe(tot_dip_mese.sort_values(by=['Mese', 'Operatore']), use_container_width=True, hide_index=True)
 
         with tab_eco_dettaglio:
             if not df_turni.empty:
                 df_dett = df_turni.copy()
                 df_dett['Ore_Turno'] = df_dett.apply(estrai_ore_t, axis=1)
-                mesi_disp_tab = sorted([m for m in df_dett['Mese_Anno'].dropna().unique() if m != "Non Riconosciuto"], reverse=True)
+                mesi_disp_tab = sorted([m for m in df_dett['Mese_Anno'].dropna().unique() if m != "Non riconosciuto"], reverse=True)
                 map_pst = {f"{r['id_postazione']} - {r['nome_cliente']}": str(r['id_postazione']).strip() for _, r in df_post.iterrows()}
 
                 cp1, cp2 = st.columns(2)
                 with cp1:
-                    mese_filtro = st.selectbox("Mese di Riferimento:", mesi_disp_tab if mesi_disp_tab else ["09/2026"])
+                    mese_filtro = st.selectbox("Mese", mesi_disp_tab if mesi_disp_tab else ["09/2026"])
                 with cp2:
-                    post_filtro_str = st.selectbox("Postazione:", list(map_pst.keys())) if map_pst else None
+                    post_filtro_str = st.selectbox("Postazione", list(map_pst.keys())) if map_pst else None
                     id_pst_filtro = map_pst[post_filtro_str] if post_filtro_str else None
 
                 turni_filtrati = df_dett[
@@ -1637,18 +1749,21 @@ if st.session_state["ruolo"] == "admin":
 
                 if not turni_filtrati.empty:
                     ore_tot = round(turni_filtrati['Ore_Turno'].sum(), 2)
-                    st.success(f"**Ore totali svolte presso {post_filtro_str} nel mese {mese_filtro}: {ore_tot} ore**")
+                    cm1, cm2, cm3 = st.columns(3)
+                    cm1.metric("Ore totali", f"{ore_tot:g}", border=True)
+                    cm2.metric("Turni", len(turni_filtrati), border=True)
+                    cm3.metric("Operatori", turni_filtrati["cognome_guardia"].nunique(), border=True)
 
                     guardie_agg = turni_filtrati.groupby('cognome_guardia')['Ore_Turno'].agg(['count', 'sum']).reset_index()
-                    guardie_agg.columns = ['Cognome Guardia', 'Numero Turni', 'Ore Complessive']
-                    guardie_agg['Ore Complessive'] = guardie_agg['Ore Complessive'].round(2)
+                    guardie_agg.columns = ['Operatore', 'Turni', 'Ore']
+                    guardie_agg['Ore'] = guardie_agg['Ore'].round(2)
                     st.dataframe(guardie_agg, use_container_width=True, hide_index=True)
 
                     tabella_exp = turni_filtrati[['id_turno', 'data', 'cognome_guardia', 'ora_inizio_prevista', 'ora_fine_prevista', 'check_in_effettivo', 'check_out_effettivo', 'Ore_Turno', 'registrato_da']]
-                    st.dataframe(tabella_exp, use_container_width=True, hide_index=True)
+                    tabella(tabella_exp)
 
                     st.download_button(
-                        "Scarica File Report (.CSV)",
+                        "Scarica il file (CSV)",
                         data=tabella_exp.to_csv(index=False).encode('utf-8'),
                         file_name=f"Report_Ore_{id_pst_filtro}_{mese_filtro.replace('/', '_')}.csv",
                         mime="text/csv"
@@ -1658,10 +1773,9 @@ if st.session_state["ruolo"] == "admin":
 
     # 7. FOTO CLOUD (SUDDIVISE PER CARTELLA: OPERATORE > DATA > POSTAZIONE)
     elif menu_admin == "Archivio foto":
-        st.subheader("Archivio foto")
-        st.caption("Naviga tra le cartelle degli operatori, le date e le postazioni per visualizzare o eliminare le foto.")
+        titolo("Archivio foto", "Le foto scattate dagli operatori, per persona, giorno e postazione.")
 
-        with st.expander("Spazio occupato & compressione foto già caricate"):
+        with st.expander("Spazio occupato e compressione"):
             st.caption("Le nuove foto vengono compresse automaticamente al caricamento. Qui puoi comprimere anche quelle già presenti: restano allo stesso posto e con lo stesso link, ma occupano molto meno spazio.")
             if st.button("Calcola spazio occupato", key="btn_calcola_spazio"):
                 try:
@@ -1673,9 +1787,9 @@ if st.session_state["ruolo"] == "admin":
                 foto_pesanti = [f for f in elenco_foto if f["size"] > SOGLIA_FOTO_PESANTE and f["path"].lower().endswith((".jpg", ".jpeg", ".png"))]
                 mb_totali = sum(f["size"] for f in elenco_foto) / (1024 * 1024)
                 cs1, cs2, cs3 = st.columns(3)
-                cs1.metric("Foto totali", len(elenco_foto))
-                cs2.metric("Spazio occupato", f"{mb_totali:.0f} MB")
-                cs3.metric("Foto ancora da comprimere", len(foto_pesanti))
+                cs1.metric("Foto totali", len(elenco_foto), border=True)
+                cs2.metric("Spazio occupato", f"{mb_totali:.0f} MB", border=True)
+                cs3.metric("Foto ancora da comprimere", len(foto_pesanti), border=True)
                 if foto_pesanti:
                     n_lotto = st.number_input("Quante foto comprimere adesso:", min_value=1, max_value=len(foto_pesanti), value=min(200, len(foto_pesanti)), key="n_lotto_compressione")
                     if st.button("Comprimi foto", type="primary", key="btn_comprimi_foto"):
@@ -1712,14 +1826,15 @@ if st.session_state["ruolo"] == "admin":
             operatori_cartelle = [item["name"] for item in root_items if "." not in item["name"]]
 
             if operatori_cartelle:
-                op_scelto = st.selectbox("Seleziona Operatore:", sorted(operatori_cartelle))
+                cf1, cf2, cf3 = st.columns(3)
+                op_scelto = cf1.selectbox("Operatore", sorted(operatori_cartelle), format_func=lambda n: n.replace("_", " "))
 
                 if op_scelto:
                     date_items = lista_storage(op_scelto)
                     date_cartelle = [item["name"] for item in date_items if "." not in item["name"]]
 
                     if date_cartelle:
-                        data_scelta = st.selectbox("Seleziona Data:", sorted(date_cartelle, reverse=True))
+                        data_scelta = cf2.selectbox("Data", sorted(date_cartelle, reverse=True), format_func=lambda g: "/".join(reversed(g.split("-"))))
 
                         if data_scelta:
                             path_pos = f"{op_scelto}/{data_scelta}"
@@ -1727,7 +1842,7 @@ if st.session_state["ruolo"] == "admin":
                             pos_cartelle = [item["name"] for item in pos_items if "." not in item["name"]]
 
                             if pos_cartelle:
-                                pos_scelta = st.selectbox("Seleziona Postazione:", sorted(pos_cartelle))
+                                pos_scelta = cf3.selectbox("Postazione", sorted(pos_cartelle), format_func=lambda n: n.replace("_", " "))
 
                                 if pos_scelta:
                                     path_file_finali = f"{op_scelto}/{data_scelta}/{pos_scelta}"
@@ -1736,8 +1851,7 @@ if st.session_state["ruolo"] == "admin":
                                     immagini_trovate = [item for item in file_items if item.get("name") and "." in item.get("name")]
 
                                     if immagini_trovate:
-                                        st.markdown(f"#### Immagini in: {path_file_finali}")
-                                        st.write("Spunta le foto che desideri eliminare definitivamente:")
+                                        st.caption(f"Foto trovate: {len(immagini_trovate)}. Spunta quelle da eliminare per sempre.")
 
                                         with st.form("form_elimina_foto_gerarchico"):
                                             paths_selezionati = []
@@ -1750,11 +1864,11 @@ if st.session_state["ruolo"] == "admin":
 
                                                 with cols[idx_f % 3]:
                                                     st.image(url_pub, caption=f"{nome_f.replace('.jpg', '').replace('_', ' ')}", use_container_width=True)
-                                                    if st.checkbox("Seleziona foto", key=f"chk_ger_{idx_f}_{nome_f}"):
+                                                    if st.checkbox("Da eliminare", key=f"chk_ger_{idx_f}_{nome_f}"):
                                                         paths_selezionati.append(f_path_rel)
 
                                             st.markdown("---")
-                                            btn_del_ger = st.form_submit_button("Elimina Foto Selezionate", type="primary", use_container_width=True)
+                                            btn_del_ger = st.form_submit_button("Elimina le foto spuntate", type="primary", use_container_width=True)
 
                                             if btn_del_ger:
                                                 if paths_selezionati:
@@ -1781,10 +1895,9 @@ if st.session_state["ruolo"] == "admin":
 
     # 8. PULIZIA OPERATORI & POSTAZIONI SENZA TURNI
     elif menu_admin == "Pulizia archivio":
-        st.subheader("Pulizia archivio")
-        st.caption("Qui trovi gli operatori e le postazioni che non hanno nessun turno (né passato né futuro). Togli la spunta a quelli da tenere, poi conferma l'eliminazione.")
+        titolo("Pulizia archivio", "Operatori e postazioni senza nessun turno. Togli la spunta a quelli da tenere, poi conferma l'eliminazione.")
 
-        tab_pul_post, tab_pul_dip, tab_pul_bianchi = st.tabs(["Postazioni senza turni", "Operatori senza turni", "Voci lasciate in bianco"])
+        tab_pul_post, tab_pul_dip, tab_pul_bianchi = st.tabs(["Postazioni senza turni", "Operatori senza turni", "Voci in bianco"])
 
         with tab_pul_post:
             ids_con_turni = set(df_turni['id_postazione']) if 'id_postazione' in df_turni.columns else set()
@@ -1794,10 +1907,10 @@ if st.session_state["ruolo"] == "admin":
             else:
                 df_pv = post_vuote[['id_postazione', 'nome_cliente', 'indirizzo_sede']].copy()
                 df_pv.insert(0, "Elimina", True)
-                edit_pv = st.data_editor(df_pv, use_container_width=True, hide_index=True, disabled=['id_postazione', 'nome_cliente', 'indirizzo_sede'], key="editor_pulizia_post")
+                edit_pv = st.data_editor(df_pv, column_config=COLONNE, use_container_width=True, hide_index=True, disabled=['id_postazione', 'nome_cliente', 'indirizzo_sede'], key="editor_pulizia_post")
                 sel_pv = edit_pv[edit_pv['Elimina'] == True]['id_postazione'].tolist()
                 conferma_pv = st.checkbox(f"Confermo l'eliminazione definitiva di {len(sel_pv)} postazioni", key="conf_pulizia_post")
-                if st.button("Elimina Postazioni Selezionate", type="primary", disabled=not (conferma_pv and sel_pv), key="btn_pulizia_post"):
+                if st.button("Elimina le postazioni spuntate", type="primary", disabled=not (conferma_pv and sel_pv), key="btn_pulizia_post"):
                     for id_pv in sel_pv:
                         supabase.table("postazioni").delete().eq("id_postazione", id_pv).execute()
                     registra_log(adm["nome"], "PULIZIA_POSTAZIONI", f"Eliminate postazioni senza turni: {sel_pv}")
@@ -1815,10 +1928,10 @@ if st.session_state["ruolo"] == "admin":
                 else:
                     df_dv = dip_vuoti[[c for c in ['id_guardia', 'cognome', 'nome', 'email'] if c in dip_vuoti.columns]].copy()
                     df_dv.insert(0, "Elimina", True)
-                    edit_dv = st.data_editor(df_dv, use_container_width=True, hide_index=True, disabled=[c for c in df_dv.columns if c != "Elimina"], key="editor_pulizia_dip")
+                    edit_dv = st.data_editor(df_dv, column_config=COLONNE, use_container_width=True, hide_index=True, disabled=[c for c in df_dv.columns if c != "Elimina"], key="editor_pulizia_dip")
                     sel_dv = edit_dv[edit_dv['Elimina'] == True]['id_guardia'].tolist()
                     conferma_dv = st.checkbox(f"Confermo l'eliminazione definitiva di {len(sel_dv)} operatori", key="conf_pulizia_dip")
-                    if st.button("Elimina Operatori Selezionati", type="primary", disabled=not (conferma_dv and sel_dv), key="btn_pulizia_dip"):
+                    if st.button("Elimina gli operatori spuntati", type="primary", disabled=not (conferma_dv and sel_dv), key="btn_pulizia_dip"):
                         for id_dv in sel_dv:
                             supabase.table("dipendenti").delete().eq("id_guardia", id_dv).execute()
                         registra_log(adm["nome"], "PULIZIA_OPERATORI", f"Eliminati operatori senza turni: {sel_dv}")
@@ -1848,13 +1961,13 @@ if st.session_state["ruolo"] == "admin":
                 df_pb = post_bianche[['id_postazione', 'nome_cliente', 'indirizzo_sede']].copy()
                 df_pb.insert(1, "Turni collegati", df_pb['id_postazione'].apply(lambda i: int((df_turni['id_postazione'] == i).sum()) if 'id_postazione' in df_turni.columns else 0))
                 df_pb.insert(0, "Elimina", True)
-                edit_pb = st.data_editor(df_pb, use_container_width=True, hide_index=True, disabled=[c for c in df_pb.columns if c != "Elimina"], key="editor_pulizia_post_bianche")
+                edit_pb = st.data_editor(df_pb, column_config=COLONNE, use_container_width=True, hide_index=True, disabled=[c for c in df_pb.columns if c != "Elimina"], key="editor_pulizia_post_bianche")
                 sel_pb = edit_pb[edit_pb['Elimina'] == True]
                 n_turni_pb = int(sel_pb['Turni collegati'].sum())
                 if n_turni_pb > 0:
-                    st.warning(f"Le postazioni selezionate hanno {n_turni_pb} turni collegati: resteranno nella sezione 'Turni senza postazione' per poterli ricollegare.")
+                    st.warning(f"Le postazioni selezionate hanno {n_turni_pb} turni collegati: li ritrovi in Postazioni, Turni da ricollegare.")
                 conferma_pb = st.checkbox(f"Confermo l'eliminazione definitiva di {len(sel_pb)} postazioni senza nome", key="conf_pulizia_post_bianche")
-                if st.button("Elimina Postazioni Senza Nome", type="primary", disabled=not (conferma_pb and len(sel_pb) > 0), key="btn_pulizia_post_bianche"):
+                if st.button("Elimina le postazioni senza nome", type="primary", disabled=not (conferma_pb and len(sel_pb) > 0), key="btn_pulizia_post_bianche"):
                     for id_pb in sel_pb['id_postazione'].tolist():
                         _elimina_riga("postazioni", "id_postazione", id_pb)
                     registra_log(adm["nome"], "PULIZIA_POSTAZIONI_BIANCHE", f"Eliminate postazioni senza nome: {sel_pb['id_postazione'].tolist()}")
@@ -1871,12 +1984,12 @@ if st.session_state["ruolo"] == "admin":
                 df_db = dip_bianchi[[c for c in ['id_guardia', 'cognome', 'nome', 'email'] if c in dip_bianchi.columns]].copy()
                 df_db.insert(1, "Turni collegati", df_db['id_guardia'].apply(lambda i: int((df_turni['id_guardia'].astype(str).str.strip().str.lower() == str(i).strip().lower()).sum()) if 'id_guardia' in df_turni.columns and not _vuoto(i) else 0))
                 df_db.insert(0, "Elimina", True)
-                edit_db = st.data_editor(df_db, use_container_width=True, hide_index=True, disabled=[c for c in df_db.columns if c != "Elimina"], key="editor_pulizia_dip_bianchi")
+                edit_db = st.data_editor(df_db, column_config=COLONNE, use_container_width=True, hide_index=True, disabled=[c for c in df_db.columns if c != "Elimina"], key="editor_pulizia_dip_bianchi")
                 sel_db = edit_db[edit_db['Elimina'] == True]
                 if int(sel_db['Turni collegati'].sum()) > 0:
                     st.warning(f"Gli operatori selezionati hanno {int(sel_db['Turni collegati'].sum())} turni collegati: i turni NON verranno cancellati.")
                 conferma_db = st.checkbox(f"Confermo l'eliminazione definitiva di {len(sel_db)} operatori senza cognome", key="conf_pulizia_dip_bianchi")
-                if st.button("Elimina Operatori Senza Cognome", type="primary", disabled=not (conferma_db and len(sel_db) > 0), key="btn_pulizia_dip_bianchi"):
+                if st.button("Elimina gli operatori senza cognome", type="primary", disabled=not (conferma_db and len(sel_db) > 0), key="btn_pulizia_dip_bianchi"):
                     for id_db in sel_db['id_guardia'].tolist():
                         _elimina_riga("dipendenti", "id_guardia", id_db)
                     registra_log(adm["nome"], "PULIZIA_OPERATORI_BIANCHI", f"Eliminati operatori senza cognome: {sel_db['id_guardia'].tolist()}")
@@ -1884,16 +1997,12 @@ if st.session_state["ruolo"] == "admin":
                     time.sleep(0.8)
                     st.rerun()
 
-    # CONTROLLO IN TEMPO REALE (dati dell'app operatori)
-    elif menu_admin == "Controllo in tempo reale":
-        pagina_controllo(adm)
-
     # 9. AUDIT LOG
     elif menu_admin == "Registro modifiche":
-        st.subheader("Registro modifiche")
+        titolo("Registro modifiche", "Le ultime 500 operazioni fatte nel gestionale.")
         res_log = supabase.table("audit_log").select("*").order("id", desc=True).limit(500).execute()
         df_log = pd.DataFrame(res_log.data)
         if not df_log.empty:
-            st.dataframe(df_log[['data_ora', 'autore', 'azione', 'dettagli']], use_container_width=True, hide_index=True)
+            tabella(df_log, ['data_ora', 'autore', 'azione', 'dettagli'])
         else:
             st.info("Nessun log presente.")

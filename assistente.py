@@ -16,7 +16,7 @@ import pydantic
 import requests
 from PIL import Image, ImageOps
 
-MODELLO = "claude-opus-5-6"
+MODELLO = "claude-sonnet-5-6"
 MODELLO_VOCE = "scribe_v3"
 LATO_MAX = 2576
 GIORNI = ["lunedì", "martedì", "mercoledì", "giovedì", "venerdì", "sabato", "domenica"]
