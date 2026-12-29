@@ -1,0 +1,10 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Gufi Security</string>
+    <string name="title_activity_main">Gufi Security</string>
+    <string name="package_name">it.gufidellanotte.operatori</string>
+    <string name="custom_url_scheme">it.gufidellanotte.operatori</string>
+    <string name="capacitor_background_geolocation_notification_channel_name">Posizione durante il turno</string>
+    <string name="capacitor_background_geolocation_notification_icon">drawable/ic_notifica</string>
+    <string name="capacitor_background_geolocation_notification_color">#6FC3DF</string>
+</resources>

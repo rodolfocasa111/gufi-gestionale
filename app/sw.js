@@ -1,6 +1,6 @@
 // Tiene in memoria solo i file dell'app, così si apre anche con poca rete. I dati arrivano sempre dal server.
-const VERSIONE = "gufi-2";
-const FILE = ["./", "index.html", "stile.css", "config.js", "sorveglianza.js", "app.js", "manifest.webmanifest", "icone/icona-192.png", "icone/logo.png", "font/barlow-condensed-600.woff2"];
+const VERSIONE = "gufi-4";
+const FILE = ["./", "index.html", "stile.css", "config.js", "sorveglianza.js", "app.js", "manifest.webmanifest", "icone/icona-192.png", "icone/logo.png", "font/barlow-condensed-600.woff2", "avvisi.html", "avvisi.js", "avvisi.webmanifest"];
 
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(VERSIONE).then((c) => c.addAll(FILE)).then(() => self.skipWaiting()));
@@ -24,4 +24,18 @@ self.addEventListener("fetch", (e) => {
       })
       .catch(() => caches.match(e.request, { ignoreSearch: true }).then((r) => r || Response.error())),
   );
+});
+
+// Notifiche ai responsabili (pagina avvisi.html)
+self.addEventListener("push", (e) => {
+  let d = {};
+  try { d = e.data.json(); } catch { /* messaggio vuoto */ }
+  e.waitUntil(self.registration.showNotification(d.titolo || "I Gufi della Notte", { body: d.testo || "", tag: d.chiave, icon: "icone/icona-192.png", lang: "it" }));
+});
+self.addEventListener("notificationclick", (e) => {
+  e.notification.close();
+  e.waitUntil(self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((c) => {
+    const aperta = c.find((f) => f.url.includes("avvisi.html"));
+    return aperta ? aperta.focus() : self.clients.openWindow("avvisi.html");
+  }));
 });

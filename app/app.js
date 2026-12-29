@@ -33,6 +33,7 @@ function avvisa(testo) {
 }
 
 class ErroreApp extends Error {}
+const SENZA_RETE = "Connessione assente o troppo lenta. Controlla la rete e riprova.";
 
 async function chiama(azione, corpo, attesa = 20000) {
   const intestazioni = {};
@@ -42,6 +43,11 @@ async function chiama(azione, corpo, attesa = 20000) {
     intestazioni["Content-Type"] = "application/json";
     corpo = JSON.stringify(corpo);
   }
+  if (window.NATIVO && !(corpo instanceof FormData)) {
+    let n;
+    try { n = await NATIVO.invia(`${SERVER}/${azione}`, intestazioni, corpo && JSON.parse(corpo), attesa); } catch { throw new ErroreApp(SENZA_RETE); }
+    return esito(azione, n, n.dati);
+  }
   const stop = new AbortController();
   const t = setTimeout(() => stop.abort(), attesa);
   let r, j;
@@ -49,10 +55,14 @@ async function chiama(azione, corpo, attesa = 20000) {
     r = await fetch(`${SERVER}/${azione}`, { method: "POST", headers: intestazioni, body: corpo, signal: stop.signal });
     j = await r.json();
   } catch {
-    throw new ErroreApp("Connessione assente o troppo lenta. Controlla la rete e riprova.");
+    throw new ErroreApp(SENZA_RETE);
   } finally {
     clearTimeout(t);
   }
+  return esito(azione, r, j);
+}
+
+function esito(azione, r, j) {
   if (r.ok) return j;
   if (r.status === 401 && azione !== "accedi") {
     memoria.scrivi(null);
@@ -61,7 +71,7 @@ async function chiama(azione, corpo, attesa = 20000) {
     if (pannello.open) pannello.close();
     mostraAccesso("Accesso scaduto o password cambiata. Accedi di nuovo.");
   }
-  throw new ErroreApp(j.errore || "Qualcosa non ha funzionato. Riprova.");
+  throw new ErroreApp(j?.errore || "Qualcosa non ha funzionato. Riprova.");
 }
 
 // --- DATE ---
@@ -106,7 +116,7 @@ function mostraAccesso(messaggio) {
 
 // --- INSTALLAZIONE ---
 function riquadroInstalla() {
-  if (matchMedia("(display-mode: standalone)").matches || navigator.standalone) return null;
+  if (window.NATIVO || matchMedia("(display-mode: standalone)").matches || navigator.standalone) return null;
   const iphone = /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
   if (iphone) {
     return el("div", { class: "installa" }, el("p", {}, el("b", {}, "Metti l'app sul telefono")),
@@ -180,7 +190,9 @@ function mostraInformativa() {
     el("h1", {}, "Posizione durante il turno"),
     el("p", {}, "Prima di continuare leggi come viene usata la tua posizione."),
     el("ul", {},
-      el("li", {}, "Viene registrata solo da quando segni l'entrata a quando segni l'uscita."),
+      el("li", {}, window.NATIVO
+        ? "Viene registrata solo da quando segni l'entrata a quando segni l'uscita, anche con l'app in secondo piano o lo schermo spento."
+        : "Viene registrata solo da quando segni l'entrata a quando segni l'uscita."),
       el("li", {}, "I responsabili vedono dove sei, gli spostamenti e la distanza dalla postazione."),
       el("li", {}, `Ogni ${c.ogni} minuti di turno ti viene chiesta una foto di verifica.`),
       el("li", {}, `Le posizioni vengono eliminate dopo ${c.giorni} ${c.giorni === 1 ? "giorno" : "giorni"}. Foto e orari restano nel gestionale.`),
@@ -267,6 +279,7 @@ async function comprimi(file) {
 }
 
 function leggiPosizione() {
+  if (window.NATIVO) return NATIVO.posizione().then((p) => ({ ...p, precisione: Math.round(p.precisione), presa: Date.now() }));
   return new Promise((ok) => {
     if (!navigator.geolocation) return ok({ errore: "Questo telefono non fornisce la posizione." });
     navigator.geolocation.getCurrentPosition(
@@ -340,7 +353,7 @@ function apriTimbra(t, tipo) {
     f.set("id_turno", t.id);
     if (tipo === "IN" || tipo === "OUT") f.set("tipo", tipo);
     if (nota) f.set("nota", nota.value);
-    if (posizione.lat != null) { f.set("lat", posizione.lat); f.set("lon", posizione.lon); }
+    if (posizione.lat != null) { f.set("lat", posizione.lat); f.set("lon", posizione.lon); f.set("simulata", posizione.simulata ? "1" : ""); }
     if (foto) f.set("foto", foto, "foto.jpg");
     try {
       if (tipo === "OUT") await sorveglianza.invia(); // gli ultimi spostamenti prima di chiudere il turno
@@ -370,7 +383,7 @@ function apriTimbra(t, tipo) {
 }
 
 // --- AVVIO ---
-if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+if ("serviceWorker" in navigator && !window.NATIVO) navigator.serviceWorker.register("sw.js").catch(() => {});
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && dati && !pannello.open) aggiorna().catch(() => {});
 });

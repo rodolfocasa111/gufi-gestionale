@@ -51,6 +51,7 @@ create table if not exists public.app_posizioni (
   lon double precision not null,
   precisione int not null,
   distanza int,
+  simulata boolean not null default false, -- posizione falsificata da un'altra app (la segnala solo l'app nativa)
   unique (id_turno, quando)
 );
 create index if not exists app_posizioni_quando on public.app_posizioni (quando);

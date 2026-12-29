@@ -3,6 +3,8 @@
 :root {
   --notte: #0c141b; --carta: #131e27; --bordo: #2c3b47; --testo: #e9edf0; --tenue: #9dabb6;
   --argento: #cfd4d6; --su-argento: #10181f; --occhi: #6fc3df; --verde: #6fc79a; --rosso: #f0897d;
+  /* Le variabili --safe-area-* le fornisce l'app nativa. */
+  --sopra: var(--safe-area-inset-top, env(safe-area-inset-top, 0px)); --sotto: var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px));
   color-scheme: dark;
 }
 * { box-sizing: border-box; }
@@ -11,7 +13,7 @@ body {
   font: 17px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   -webkit-tap-highlight-color: transparent;
 }
-main { max-width: 560px; margin: 0 auto; padding: max(16px, env(safe-area-inset-top)) 16px calc(96px + env(safe-area-inset-bottom)); min-height: 100dvh; }
+main { max-width: 560px; margin: 0 auto; padding: calc(16px + var(--sopra)) 16px calc(96px + var(--sotto)); min-height: 100dvh; }
 h1, h2, h3, p { margin: 0; }
 h1, .orario, nav button, .riga > div:last-child { font-family: "Barlow Condensed", system-ui, sans-serif; font-weight: 600; }
 h1 { font-size: 1.9rem; line-height: 1.15; }
@@ -62,14 +64,14 @@ input[type=text], input[type=password] {
 
 nav {
   position: fixed; inset: auto 0 0; background: var(--carta); border-top: 1px solid var(--bordo);
-  padding: 8px 16px calc(8px + env(safe-area-inset-bottom)); display: flex; justify-content: center; gap: 8px;
+  padding: 8px 16px calc(8px + var(--sotto)); display: flex; justify-content: center; gap: 8px;
 }
 nav button { max-width: 264px; min-height: 48px; border: 0; color: var(--tenue); }
 nav button { font-size: 1.2rem; border-radius: 0; }
 nav button[aria-current=page] { color: var(--testo); box-shadow: inset 0 -3px var(--occhi); }
 
 dialog {
-  border: 0; padding: 22px 20px calc(22px + env(safe-area-inset-bottom)); margin: auto auto 0; width: 100%; max-width: 560px; max-height: 94dvh; overflow: auto;
+  border: 0; padding: 22px 20px calc(22px + var(--sotto)); margin: auto auto 0; width: 100%; max-width: 560px; max-height: 94dvh; overflow: auto;
   background: var(--carta); color: var(--testo); border-radius: 0; border-top: 2px solid var(--argento);
 }
 dialog::backdrop { background: rgb(5 9 18 / .7); }
@@ -78,6 +80,7 @@ dialog .gruppo { display: grid; gap: 10px; margin-top: 18px; }
 .sorveglianza { display: flex; gap: 10px; align-items: baseline; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--bordo); }
 .sorveglianza::before { content: ""; flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--tenue); }
 .sorveglianza.ok::before { background: var(--verde); }
+.sorveglianza button { width: auto; min-height: 44px; padding: 0; text-align: left; }
 .sorveglianza.no::before { background: var(--rosso); }
 .verifica { border: 2px solid var(--occhi); border-radius: 4px; padding: 18px; margin-top: 18px; display: grid; gap: 12px; }
 .informativa { display: grid; gap: 14px; padding-top: 12px; }
@@ -88,7 +91,7 @@ dialog .gruppo { display: grid; gap: 10px; margin-top: 18px; }
 
 .installa { border: 1px dashed var(--bordo); border-radius: 4px; padding: 16px; margin-top: 24px; display: grid; gap: 12px; }
 #avviso {
-  position: fixed; left: 16px; right: 16px; bottom: calc(88px + env(safe-area-inset-bottom)); max-width: 528px; margin: 0 auto; padding: 14px 16px;
+  position: fixed; left: 16px; right: 16px; bottom: calc(88px + var(--sotto)); max-width: 528px; margin: 0 auto; padding: 14px 16px;
   border-radius: 4px; background: var(--verde); color: #06281a; font-weight: 600; opacity: 0; visibility: hidden; transition: opacity .2s;
 }
 #avviso.visibile { opacity: 1; visibility: visible; }

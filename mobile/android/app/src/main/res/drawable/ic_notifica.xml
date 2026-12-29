@@ -1,0 +1,4 @@
+<!-- Scudo con luna: le icone di notifica Android devono essere a un solo colore. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+    <path android:fillColor="#FFFFFF" android:fillType="evenOdd" android:pathData="M12,2L4,5v6c0,5 3.4,9.7 8,11c4.600,-1.300 8,-6 8,-11V5L12,2zM14.500,15.500a4.500,4.500 0,1 1,0 -8a5.200,5.200 0,0 0,0 8z"/>
+</vector>

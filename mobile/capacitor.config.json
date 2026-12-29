@@ -1,0 +1,10 @@
+{
+  "appId": "it.gufidellanotte.operatori",
+  "appName": "Gufi Security",
+  "webDir": "www",
+  "backgroundColor": "#0c141b",
+  "android": { "useLegacyBridge": true },
+  "plugins": {
+    "LocalNotifications": { "smallIcon": "ic_notifica", "iconColor": "#6FC3DF" }
+  }
+}
